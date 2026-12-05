@@ -601,13 +601,32 @@ Samples Operator starts as `Removed`, and the default OperatorHub catalogs are
 disabled (`disableAllDefaultSources: true`, the step Red Hat's
 restricted-network docs have you do by hand after install).
 
-**Mirrored operators need a day-2 step.** `sno_mirror_operators` fills the
-registry, but the `CatalogSource` and `ImageTagMirrorSet` that make the catalog
-usable — and, with the default catalogs disabled, the only catalog the cluster
-has — are written to
-`<sno_mirror_dir>/working-dir/cluster-resources/` and are **not** applied by
-these playbooks — `oc apply -f` them yourself once the cluster is up. The
-release payload itself needs nothing extra: `imageDigestSources` in
+**A third is applied after install.** On OCP 5.x (and 4.18+),
+`disableAllDefaultSources` removes the default OLM v0 `CatalogSource`s only;
+the OLM v1 `ClusterCatalog`s (`openshift-redhat-operators`,
+`openshift-certified-operators`, `openshift-community-operators`) stay and
+keep retrying registry.redhat.io. The cluster creates those itself, so they
+cannot be set from the ISO: `02` patches them to
+`spec.availabilityMode: Unavailable` once the install completes.
+
+**Mirrored operators: set `sno_mirror_apply_cluster_resources: true`.**
+`sno_mirror_operators` fills the registry, but what makes the catalog usable —
+and, with the defaults disabled, the only catalog the cluster has — is written
+to `<sno_mirror_dir>/working-dir/cluster-resources/`:
+
+| File | What it is |
+|---|---|
+| `idms-oc-mirror.yaml`, `itms-oc-mirror.yaml` | operator image mirror sets |
+| `cs-*.yaml` | `CatalogSource` (OLM v0) |
+| `cc-*.yaml` | `ClusterCatalog` (OLM v1, new in 5.x output) |
+| `signature-configmap.yaml` | release signatures, for upgrades from the mirror |
+| `updateService.yaml` | only with `sno_mirror_graph`; **not** applied (needs the OSUS operator) |
+
+With the flag on, `02` copies them to the bastion, applies them in that order
+at the end of the run, and waits up to `sno_mirror_catalog_timeout` for each
+`CatalogSource` to report `READY` and each `ClusterCatalog` to be `Serving`.
+With it off (the default) nothing changes: `oc apply -f` them yourself. The
+release payload needs none of this — `imageDigestSources` in
 `install-config.yaml` covers it.
 
 > **Not covered: a fully air-gapped build host.** This path assumes the host can

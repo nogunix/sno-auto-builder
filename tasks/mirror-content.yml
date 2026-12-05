@@ -147,8 +147,9 @@
 #
 # Only the release payload's repositories (quay.io/openshift-release-dev/) are
 # checked. Operator catalogs and sno_mirror_additional_images also land in this
-# file, but wiring those up is a documented day-2 `oc apply`, not something
-# install-config is meant to carry.
+# file, but wiring those up is a post-install step (02, opt-in via
+# sno_mirror_apply_cluster_resources), not something install-config is meant
+# to carry.
 - name: Read the mirror sets oc-mirror generated
   ansible.builtin.slurp:
     src: "{{ sno_mirror_dir }}/working-dir/cluster-resources/idms-oc-mirror.yaml"

@@ -179,6 +179,16 @@ sno_mirror_operators: []
 sno_mirror_require_pinned_operators: false
 sno_mirror_additional_images: []
 
+# Apply what oc-mirror wrote to working-dir/cluster-resources/ (operator
+# IDMS/ITMS, the CatalogSource and OLM v1 ClusterCatalog, and the release
+# signature ConfigMap) at the end of 02, and wait for the catalogs to come up.
+# Off by default: without sno_mirror_operators there is nothing to serve, and
+# the release payload needs none of it. updateService.yaml is never applied —
+# it needs the OpenShift Update Service operator installed first.
+sno_mirror_apply_cluster_resources: false
+# How long 02 waits for each mirrored catalog (oc wait --timeout syntax).
+sno_mirror_catalog_timeout: "10m"
+
 # Where the mirrored payload ends up, as install-config's imageDigestSources.
 # These two paths are oc-mirror v2's layout. oc-mirror also writes the
 # authoritative version to
