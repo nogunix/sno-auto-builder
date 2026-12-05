@@ -15,14 +15,22 @@
 # ride in the ISO the way the OperatorHub setting does.
 #
 # Patched only if present: a cluster without OLM v1 has no ClusterCatalog type
-# at all (the lookup then fails, which is fine), and a future release may drop
-# or rename a default.
+# at all, and a future release may drop or rename a default. Only that one
+# error is tolerated — any other failure (API not answering, auth) is retried
+# and then fails the run, rather than silently skipping every patch below.
 - name: List the ClusterCatalogs
   ansible.builtin.command:
     cmd: oc get clustercatalogs -o name
   register: _sno_clustercatalogs
   changed_when: false
-  failed_when: false
+  failed_when:
+    - _sno_clustercatalogs.rc != 0
+    - "\"doesn't have a resource type\" not in _sno_clustercatalogs.stderr"
+  until: >-
+    _sno_clustercatalogs.rc == 0
+    or "doesn't have a resource type" in _sno_clustercatalogs.stderr
+  retries: 6
+  delay: 10
 
 - name: Make the default ClusterCatalogs unavailable (disconnected)
   ansible.builtin.command:
