@@ -156,8 +156,9 @@ sno_mirror_max_version: "5.0.1"
 # ~236 GB cache (disk full) unpinned, against 124 images / 53.7 GB pinned to
 # each default-channel head. Find the default channel and its head with
 #   oc-mirror list operators --v1 --catalog <catalog> --package <name>
-# (README, "Mirroring operators", shows how to run it before 01). HEAD is a
-# bundle name — use it without the "<name>.v" prefix as the version.
+# and the versions with --channel <default> (README, "Mirroring operators",
+# shows how to run it before 01). HEAD is a bundle name, not a version: use
+# the entry of the --channel list that the HEAD name ends with.
 # e.g.
 #   sno_mirror_operators:
 #     - catalog: registry.redhat.io/redhat/redhat-operator-index:v5.0

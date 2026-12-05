@@ -514,8 +514,8 @@ sno_mirror_operators:
       - name: local-storage-operator
         channels:
           - name: stable              # the package's DEFAULT CHANNEL
-            minVersion: "<version>"   # HEAD minus "<package>.v"; same in
-            maxVersion: "<version>"   # both = just the head
+            minVersion: "<version>"   # the head's version (see below); the
+            maxVersion: "<version>"   # same in both = just the head
 ```
 
 With oc-mirror v2, a package listed **without `channels`** mirrors the head of
@@ -530,32 +530,41 @@ rhacs-operator alone contributed ~240 images (rhacs-3.62 … rhacs-5.0).
 
 To find a package's default channel and its head, fetch `oc-mirror` yourself —
 `01` only downloads it in its mirroring stage, after you have set the pins —
-and point it at your pull secret through a scratch `XDG_RUNTIME_DIR`, so your
-own `$XDG_RUNTIME_DIR/containers/auth.json` is left alone:
+and point it at your pull secret through a private scratch `XDG_RUNTIME_DIR`,
+so your own `$XDG_RUNTIME_DIR/containers/auth.json` is left alone. `oc-mirror`
+links against `libgpgme.so.11`, which `01` would otherwise install for you:
 
 ```bash
-mkdir -p /tmp/oc-mirror-list/containers && cd /tmp/oc-mirror-list
+sudo dnf install -y 'libgpgme.so.11()(64bit)'   # Fedora 44+: compat-gpgme124; Ubuntu: libgpgme11
+d=$(mktemp -d) && mkdir "$d/containers"
 curl -fsSL https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/stable-4.22/oc-mirror.tar.gz \
-  | tar xz oc-mirror && chmod +x oc-mirror      # stable-4.22 = sno_oc_mirror_version
-install -m 0600 ~/openshift-pull-secret/openshift-pull-secret.txt containers/auth.json  # sno_pull_secret_path
-XDG_RUNTIME_DIR=$PWD ./oc-mirror list operators --v1 \
-  --catalog registry.redhat.io/redhat/redhat-operator-index:v5.0 \
-  --package local-storage-operator
+  | tar xz -C "$d" oc-mirror && chmod +x "$d/oc-mirror"   # stable-4.22 = sno_oc_mirror_version
+install -m 0600 ~/openshift-pull-secret/openshift-pull-secret.txt "$d/containers/auth.json"  # sno_pull_secret_path
+ocm() { XDG_RUNTIME_DIR=$d "$d/oc-mirror" list operators --v1 \
+          --catalog registry.redhat.io/redhat/redhat-operator-index:v5.0 "$@"; }
+ocm --package local-storage-operator                    # default channel + head bundle
+ocm --package local-storage-operator --channel stable   # versions in that channel
+rm -rf "$d"
 ```
 
 ```
-NAME                    DISPLAY NAME  DEFAULT CHANNEL
-local-storage-operator                stable
-
 PACKAGE                 CHANNEL  HEAD
 local-storage-operator  stable   local-storage-operator.v5.0.0-202611250233
+
+VERSIONS
+5.0.0-202610271435
+5.0.0-202611030132
+5.0.0-202611250233
 ```
 
-`HEAD` is a bundle name, not a version: drop the `<package>.v` prefix and use
-the rest (`5.0.0-202611250233` here) for both `minVersion` and `maxVersion`
-under the `DEFAULT CHANNEL`. (`--v1` only selects the listing code path; the
-mirror itself still runs oc-mirror v2. Once `01` has run, the same binary is
-at `<sno_mirror_dir>/oc-mirror`.)
+`HEAD` is a bundle *name*, and bundle names do not follow one pattern
+(`local-storage-operator.v5.0.0-…`, but `costmanagement-metrics-operator.4.5.1`).
+Take the version from the `--channel` list instead — the entry the `HEAD` name
+ends with (`5.0.0-202611250233` here) — and use it for both `minVersion` and
+`maxVersion`. That list is **not** sorted, so do not just take its last line.
+(`--v1` only selects the listing code path; the mirror itself still runs
+oc-mirror v2. Once `01` has run, a copy of the binary is at
+`<sno_mirror_dir>/oc-mirror`.)
 
 `01` prints a warning for every unpinned package or whole catalog; set
 `sno_mirror_require_pinned_operators: true` to make it a failure. Size the
