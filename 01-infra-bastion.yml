@@ -6,6 +6,62 @@
     - vars.yml
 
   tasks:
+    # OCP 5.x installs RHCOS 10 (osImageStream defaults to rhel-10 for major
+    # >= 5), and RHEL 10 needs an x86-64-v3 CPU (KCS 7066628). Nothing in the
+    # installer, the agent or MCO checks for it, so an older CPU only fails
+    # once RHCOS 10 boots, well into 02. The master VM uses
+    # cpu mode = "host-passthrough", so the host's CPU is what the node gets.
+    #
+    # The target major comes from the mirror pin when disconnected (the two
+    # are asserted equal there), otherwise from sno_cluster_version. A bare
+    # channel such as "stable" or "fast" has no number and follows the newest
+    # GA, which is 5.x — so it counts as 5.
+    - name: Determine the OpenShift major version being installed
+      vars:
+        _sno_version_source: "{{ sno_mirror_max_version if sno_disconnected | bool else sno_cluster_version }}"
+      ansible.builtin.set_fact:
+        _sno_target_major: >-
+          {{ (_sno_version_source | regex_findall('(\d+)\.') | default(['5'], true) | first) | int }}
+
+    # The glibc loader reports the levels it supports ("x86-64-v3 (supported,
+    # searched)"); its path differs between distros. Older glibc has no
+    # --help, so fall back to the CPU flags that make up the v3 level.
+    - name: Check the host CPU supports x86-64-v3
+      ansible.builtin.shell:
+        cmd: |
+          set -o pipefail
+          for ld in /usr/lib64/ld-linux-x86-64.so.2 /lib64/ld-linux-x86-64.so.2; do
+            if [ -x "$ld" ] && out=$("$ld" --help 2>/dev/null) && grep -q 'x86-64-v3' <<<"$out"; then
+              if grep -q 'x86-64-v3 (supported' <<<"$out"; then echo supported; else echo 'unsupported (glibc loader)'; fi
+              exit 0
+            fi
+          done
+          flags=" $(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2) "
+          missing=""
+          for f in avx avx2 bmi1 bmi2 f16c fma abm movbe xsave; do
+            case "$flags" in *" $f "*) ;; *) missing="$missing $f" ;; esac
+          done
+          if [ -z "$missing" ]; then echo supported; else echo "unsupported (missing:$missing)"; fi
+        executable: /bin/bash
+      register: _sno_cpu_v3
+      changed_when: false
+      when:
+        - sno_check_cpu_level | bool
+        - _sno_target_major | int >= 5
+        - ansible_facts['architecture'] == 'x86_64'
+
+    - name: Assert the host CPU can run RHCOS 10
+      ansible.builtin.assert:
+        that:
+          - _sno_cpu_v3.stdout == 'supported'
+        fail_msg: >-
+          OpenShift {{ _sno_target_major }}.x installs RHCOS 10, which needs an
+          x86-64-v3 CPU, and this host's CPU is {{ _sno_cpu_v3.stdout }}. The
+          master VM passes the host CPU through, so the node would only fail
+          once RHCOS 10 boots. Install 4.x instead (e.g. sno_cluster_version:
+          "stable-4.22"), or set sno_check_cpu_level: false to skip this check.
+      when: _sno_cpu_v3 is not skipped
+
     - name: Ensure policycoreutils-python-utils is installed (provides semanage)
       ansible.builtin.dnf:
         name: policycoreutils-python-utils

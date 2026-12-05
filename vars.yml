@@ -22,6 +22,11 @@ sno_tf_dir: "{{ sno_base_dir }}/work"
 sno_cluster_version: "stable"
 sno_pull_secret_path: "{{ lookup('env', 'HOME') }}/openshift-pull-secret/openshift-pull-secret.txt"
 
+# OCP 5.x installs RHCOS 10, which needs an x86-64-v3 CPU (AVX2 era: Intel
+# Haswell / AMD Excavator or newer). 01 checks the host CPU before creating
+# anything when the target is 5.x. Set false only to skip that check.
+sno_check_cpu_level: true
+
 # Management network (default_network) — host ↔ bastion, DHCP-assigned
 # The bastion's management IP is NOT fixed here: it comes from the libvirt DHCP
 # lease and is read back from the `bastion_ip` OpenTofu output at runtime.
