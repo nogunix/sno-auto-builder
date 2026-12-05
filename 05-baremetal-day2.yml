@@ -232,13 +232,13 @@
       ansible.builtin.shell:
         cmd: |
           set -e
-          nmcli -t -f NAME con show | grep -qx sno-storage || \
+          nmcli con show sno-storage >/dev/null 2>&1 || \
             nmcli con add type ethernet ifname {{ _stor }} con-name sno-storage
           nmcli con mod sno-storage ipv4.method manual \
             ipv4.addresses "{{ sno_storage_router_ip }}/{{ sno_storage_network.split('/')[1] }},{{ sno_storage_target_ip }}/32" \
             ipv6.method disabled connection.autoconnect yes
           nmcli con up sno-storage
-          nmcli -t -f NAME con show | grep -qx sno-vlan{{ sno_mgmt_vlan_id }} || \
+          nmcli con show sno-vlan{{ sno_mgmt_vlan_id }} >/dev/null 2>&1 || \
             nmcli con add type vlan con-name sno-vlan{{ sno_mgmt_vlan_id }} dev {{ _clus }} id {{ sno_mgmt_vlan_id }}
           nmcli con mod sno-vlan{{ sno_mgmt_vlan_id }} ipv4.method manual \
             ipv4.addresses {{ sno_mgmt_vlan_bastion_ip }}/{{ sno_mgmt_vlan_network.split('/')[1] }} ipv6.method disabled
