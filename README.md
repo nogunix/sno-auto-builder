@@ -51,9 +51,16 @@ Runs comfortably on a Linux mini PC or spare workstation:
 
 | Resource | Minimum | Notes |
 |---|---|---|
-| CPU | 10 cores / threads | Hardware virtualization (VT-x / AMD-V) required |
+| CPU | 10 cores / threads | Hardware virtualization (VT-x / AMD-V) required; **x86-64-v3** (AVX2: Intel Haswell / AMD Excavator or newer) for OCP 5.x |
 | RAM | 28 GB | 24 GB for VMs (defaults) + host OS headroom |
 | Disk | 256 GB free | 140 GB for VM images + host OS |
+
+OCP 5.x installs RHCOS 10, which does not boot on CPUs below x86-64-v3, and
+the master VM passes the host CPU straight through. The installer does not
+check this, so `01` does: when the target version is 5.x it fails up front on
+an older CPU instead of an hour into `02`. On such a host, install 4.x
+(`sno_cluster_version: "stable-4.22"`); `sno_check_cpu_level: false` skips the
+check.
 
 **VM breakdown (default `vars.yml`):**
 
