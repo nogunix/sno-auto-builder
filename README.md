@@ -513,9 +513,9 @@ sno_mirror_operators:
     packages:
       - name: local-storage-operator
         channels:
-          - name: stable              # the package's default channel
-            minVersion: "<head>"      # same version in both = just the head
-            maxVersion: "<head>"
+          - name: stable              # the package's DEFAULT CHANNEL
+            minVersion: "<version>"   # HEAD minus "<package>.v"; same in
+            maxVersion: "<version>"   # both = just the head
 ```
 
 With oc-mirror v2, a package listed **without `channels`** mirrors the head of
@@ -528,13 +528,34 @@ and filled a 236 GB cache when listed by name, against 124 images and a
 53.7 GB archive when each was pinned to its default-channel head.
 rhacs-operator alone contributed ~240 images (rhacs-3.62 … rhacs-5.0).
 
-To find a package's default channel and its head:
+To find a package's default channel and its head, fetch `oc-mirror` yourself —
+`01` only downloads it in its mirroring stage, after you have set the pins —
+and point it at your pull secret through a scratch `XDG_RUNTIME_DIR`, so your
+own `$XDG_RUNTIME_DIR/containers/auth.json` is left alone:
 
 ```bash
-<sno_base_dir>/mirror/oc-mirror list operators --v1 \
+mkdir -p /tmp/oc-mirror-list/containers && cd /tmp/oc-mirror-list
+curl -fsSL https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/stable-4.22/oc-mirror.tar.gz \
+  | tar xz oc-mirror && chmod +x oc-mirror      # stable-4.22 = sno_oc_mirror_version
+install -m 0600 ~/openshift-pull-secret/openshift-pull-secret.txt containers/auth.json  # sno_pull_secret_path
+XDG_RUNTIME_DIR=$PWD ./oc-mirror list operators --v1 \
   --catalog registry.redhat.io/redhat/redhat-operator-index:v5.0 \
-  --package rhacs-operator
+  --package local-storage-operator
 ```
+
+```
+NAME                    DISPLAY NAME  DEFAULT CHANNEL
+local-storage-operator                stable
+
+PACKAGE                 CHANNEL  HEAD
+local-storage-operator  stable   local-storage-operator.v5.0.0-202611250233
+```
+
+`HEAD` is a bundle name, not a version: drop the `<package>.v` prefix and use
+the rest (`5.0.0-202611250233` here) for both `minVersion` and `maxVersion`
+under the `DEFAULT CHANNEL`. (`--v1` only selects the listing code path; the
+mirror itself still runs oc-mirror v2. Once `01` has run, the same binary is
+at `<sno_mirror_dir>/oc-mirror`.)
 
 `01` prints a warning for every unpinned package or whole catalog; set
 `sno_mirror_require_pinned_operators: true` to make it a failure. Size the
