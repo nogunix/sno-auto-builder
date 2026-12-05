@@ -504,14 +504,42 @@ qcow2, so the unused space costs nothing — but raising
 `sno_bastion_disk_size` on an *existing* lab makes OpenTofu replace the bastion
 volume. Set it before the first run, or tear down first.
 
-To mirror operators as well, fill in `sno_mirror_operators`:
+**Mirroring operators.** To mirror operators as well, fill in `sno_mirror_operators` — and **pin every
+package to one channel and version**:
 
 ```yaml
 sno_mirror_operators:
   - catalog: registry.redhat.io/redhat/redhat-operator-index:v5.0
     packages:
       - name: local-storage-operator
+        channels:
+          - name: stable              # the package's default channel
+            minVersion: "<head>"      # same version in both = just the head
+            maxVersion: "<head>"
 ```
+
+With oc-mirror v2, a package listed **without `channels`** mirrors the head of
+**every** channel, not just the default one, and a catalog listed without
+`packages` mirrors the whole index. For packages with long channel histories
+that adds up fast: eight packages from `redhat-operator-index:v5.0`
+(rhacs-operator, cluster-logging, loki-operator, openshift-pipelines-operator-rh,
+openshift-gitops-operator, rhtas-operator, rhdh, devspaces) came to 643 images
+and filled a 236 GB cache when listed by name, against 124 images and a
+53.7 GB archive when each was pinned to its default-channel head.
+rhacs-operator alone contributed ~240 images (rhacs-3.62 … rhacs-5.0).
+
+To find a package's default channel and its head:
+
+```bash
+<sno_base_dir>/mirror/oc-mirror list operators --v1 \
+  --catalog registry.redhat.io/redhat/redhat-operator-index:v5.0 \
+  --package rhacs-operator
+```
+
+`01` prints a warning for every unpinned package or whole catalog; set
+`sno_mirror_require_pinned_operators: true` to make it a failure. Size the
+disks for what you pin, too: `sno_mirror_min_host_disk` (60 GB) and
+`sno_mirror_min_bastion_disk` (100 GB) cover the release payload only.
 
 Teardown needs nothing extra: the registry goes with the bastion VM, and
 `99-destroy-all.yml` removes the host's `/etc/hosts` entry and both copies of

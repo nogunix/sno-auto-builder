@@ -125,6 +125,10 @@ sno_mirror_min_bastion_disk: 100
 # The host needs room too: oc-mirror keeps a workspace *and* a cache, and the
 # cache is not deleted after a run. Both are pinned under sno_mirror_dir so
 # that 99-destroy-all.yml reclaims them with sno_base_dir.
+# 60 GB covers the release payload only. Operators need far more — budget the
+# size of the pinned set on top (eight pinned packages came to ~54 GB; the same
+# eight unpinned filled a 236 GB cache), and raise sno_mirror_min_bastion_disk
+# to match, since the registry holds the same content.
 sno_mirror_min_host_disk: 60
 
 # oc-mirror is fetched from its own client directory, deliberately decoupled
@@ -145,11 +149,26 @@ sno_mirror_graph: false
 sno_mirror_channel: "stable-5.0"
 sno_mirror_min_version: "5.0.1"
 sno_mirror_max_version: "5.0.1"
-# Optional extras, e.g.
+# Optional extras. Pin every operator package to one channel *and* a version:
+# oc-mirror v2 mirrors the head of EVERY channel for a package listed without
+# `channels`, and a catalog listed without `packages` mirrors the whole index.
+# For eight packages from redhat-operator-index:v5.0 that was 643 images and a
+# ~236 GB cache (disk full) unpinned, against 124 images / 53.7 GB pinned to
+# each default-channel head. Find the default channel and its head with
+#   oc-mirror list operators --v1 --catalog <catalog> --package <name>
+# e.g.
 #   sno_mirror_operators:
 #     - catalog: registry.redhat.io/redhat/redhat-operator-index:v5.0
-#       packages: [{name: local-storage-operator}]
+#       packages:
+#         - name: local-storage-operator
+#           channels:
+#             - name: stable
+#               minVersion: "<head version>"
+#               maxVersion: "<head version>"
+# 01 warns about unpinned packages; set sno_mirror_require_pinned_operators to
+# make that a failure instead.
 sno_mirror_operators: []
+sno_mirror_require_pinned_operators: false
 sno_mirror_additional_images: []
 
 # Where the mirrored payload ends up, as install-config's imageDigestSources.
