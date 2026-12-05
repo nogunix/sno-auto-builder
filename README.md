@@ -607,7 +607,9 @@ the OLM v1 `ClusterCatalog`s (`openshift-redhat-operators`,
 `openshift-certified-operators`, `openshift-community-operators`) stay and
 keep retrying registry.redhat.io. The cluster creates those itself, so they
 cannot be set from the ISO: `02` patches them to
-`spec.availabilityMode: Unavailable` once the install completes.
+`spec.availabilityMode: Unavailable` once the install completes. The cluster
+does not reset it: its operator only owns the catalogs' `source` and
+`priority`.
 
 **Mirrored operators: set `sno_mirror_apply_cluster_resources: true`.**
 `sno_mirror_operators` fills the registry, but what makes the catalog usable —

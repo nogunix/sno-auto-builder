@@ -114,11 +114,13 @@
       loop: "{{ _sno_cluster_resources | select('match', '^cs-') | list }}"
       changed_when: false
 
-    # The ClusterCatalog is the OLM v1 counterpart. Its unpacker (catalogd)
-    # may not trust the mirror CA the way the CatalogSource pods do — seen on
-    # a 5.0.1 cluster installed without additionalTrustBundlePolicy: Always,
-    # which this repo sets, so it is expected but not proven to work here
-    # (issue #13). Checked separately so a failure says what to do about it.
+    # The ClusterCatalog is the OLM v1 counterpart, unpacked by catalogd. On a
+    # 5.0.1 cluster installed *without* additionalTrustBundlePolicy: Always it
+    # failed with x509 against the mirror until the CA was added through
+    # image.config additionalTrustedCA (issue #13). This repo sets Always, and
+    # a live 5.0.1 run here served the mirrored ClusterCatalog with
+    # additionalTrustedCA unset. Still checked separately, so that if a lab
+    # ever drops Always the failure says what to do about it.
     - name: Wait for the mirrored ClusterCatalogs to serve
       ansible.builtin.command:
         cmd: >-
@@ -143,5 +145,6 @@
           trust the mirror CA. Add it via
           image.config.openshift.io/cluster spec.additionalTrustedCA (a
           ConfigMap in openshift-config keyed
-          {{ sno_mirror_registry_host }}..{{ sno_mirror_registry_port }}) and
-          report it on issue #13.
+          {{ sno_mirror_registry_host }}..{{ sno_mirror_registry_port }}), and
+          check install-config.yaml still has additionalTrustBundlePolicy:
+          Always.
