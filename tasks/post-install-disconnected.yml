@@ -1,0 +1,147 @@
+---
+# Disconnected install, stage 4 (bastion): cluster settings that can only be
+# made once the cluster is up.
+#
+# Imported at the end of 02-create-sno-cluster.yml's bastion play, after the
+# kubeconfig has been copied to the bastion user's ~/.kube/config. Runs `oc`
+# as that user (no become): root has no kubeconfig on the bastion.
+
+# OCP 5.x (and 4.18+) also ships OLM v1 ClusterCatalogs pointing at
+# registry.redhat.io. OperatorHub's disableAllDefaultSources, which 01 sets at
+# install time, only removes the OLM v0 CatalogSources — on a live 5.0.1 SNO
+# the three ClusterCatalogs stayed and kept retrying ("pinging container
+# registry registry.redhat.io"). availabilityMode: Unavailable stops that.
+# They are created by the cluster, not by installer manifests, so this cannot
+# ride in the ISO the way the OperatorHub setting does.
+#
+# Patched only if present: a cluster without OLM v1 has no ClusterCatalog type
+# at all, and a future release may drop or rename a default. Only that one
+# error is tolerated — any other failure (API not answering, auth) is retried
+# and then fails the run, rather than silently skipping every patch below.
+- name: List the ClusterCatalogs
+  ansible.builtin.command:
+    cmd: oc get clustercatalogs -o name
+  register: _sno_clustercatalogs
+  changed_when: false
+  failed_when:
+    - _sno_clustercatalogs.rc != 0
+    - "\"doesn't have a resource type\" not in _sno_clustercatalogs.stderr"
+  until: >-
+    _sno_clustercatalogs.rc == 0
+    or "doesn't have a resource type" in _sno_clustercatalogs.stderr
+  retries: 6
+  delay: 10
+
+- name: Make the default ClusterCatalogs unavailable (disconnected)
+  ansible.builtin.command:
+    cmd: >-
+      oc patch clustercatalog {{ item }} --type merge
+      -p '{"spec":{"availabilityMode":"Unavailable"}}'
+  loop:
+    - openshift-redhat-operators
+    - openshift-certified-operators
+    - openshift-community-operators
+    - openshift-redhat-marketplace
+  when: ('clustercatalog.olm.operatorframework.io/' ~ item) in _sno_clustercatalogs.stdout_lines
+  register: _sno_clustercatalog_patch
+  changed_when: "'(no change)' not in _sno_clustercatalog_patch.stdout"
+
+# Opt-in: apply what oc-mirror wrote to working-dir/cluster-resources/, so a
+# run with sno_mirror_operators ends with a usable catalog instead of a manual
+# `oc apply`. With the defaults disabled above, the mirrored catalog is the
+# only one the cluster has.
+#
+# Order matters: the mirror sets and the signature ConfigMap go first, so the
+# catalog pods can already pull from the mirror when they start.
+# updateService.yaml (only written with sno_mirror_graph) is left out on
+# purpose — it needs the OpenShift Update Service operator installed first.
+- name: Apply the oc-mirror cluster resources
+  when: sno_mirror_apply_cluster_resources | bool
+  vars:
+    _sno_cluster_resources_src: "{{ sno_mirror_dir }}/working-dir/cluster-resources"
+    _sno_cluster_resources_dest: "/home/{{ sno_bastion_user }}/cluster-resources"
+    # fileglob runs on the controller, which is where oc-mirror wrote them.
+    # Guarded by the flag because a loop is templated before the block's
+    # `when`, so the lookup would otherwise run (and warn about a missing
+    # directory) on every disconnected run that leaves the flag off.
+    _sno_cluster_resources_all: >-
+      {{ query('ansible.builtin.fileglob', _sno_cluster_resources_src ~ '/*.yaml')
+         | map('basename') | sort | list
+         if sno_mirror_apply_cluster_resources | bool else [] }}
+    _sno_cluster_resources: >-
+      {{ (_sno_cluster_resources_all | select('match', '^(idms|itms)-') | list)
+         + (_sno_cluster_resources_all | select('equalto', 'signature-configmap.yaml') | list)
+         + (_sno_cluster_resources_all | select('match', '^(cs|cc)-') | list) }}
+  block:
+    - name: Assert oc-mirror left cluster resources to apply
+      ansible.builtin.assert:
+        that:
+          - _sno_cluster_resources | length > 0
+        fail_msg: >-
+          sno_mirror_apply_cluster_resources is true but
+          {{ _sno_cluster_resources_src }} has no idms-/itms-/cs-/cc-*.yaml or
+          signature-configmap.yaml. Has 01-infra-bastion.yml completed a
+          mirror run on this host?
+
+    - name: Create the cluster resources directory on the bastion
+      ansible.builtin.file:
+        path: "{{ _sno_cluster_resources_dest }}"
+        state: directory
+        mode: '0700'
+
+    - name: Copy the cluster resources to the bastion
+      ansible.builtin.copy:
+        src: "{{ _sno_cluster_resources_src }}/{{ item }}"
+        dest: "{{ _sno_cluster_resources_dest }}/{{ item }}"
+        mode: '0600'
+      loop: "{{ _sno_cluster_resources }}"
+
+    # IDMS/ITMS changes are rolled out by the MCO without a drain or reboot,
+    # so this does not bounce the single node.
+    - name: Apply the cluster resources
+      ansible.builtin.command:
+        cmd: oc apply -f {{ _sno_cluster_resources_dest }}/{{ item }}
+      loop: "{{ _sno_cluster_resources }}"
+      register: _sno_cluster_resources_apply
+      changed_when: _sno_cluster_resources_apply.stdout is search('created|configured')
+
+    - name: Wait for the mirrored CatalogSources to be READY
+      ansible.builtin.command:
+        cmd: >-
+          oc wait -f {{ _sno_cluster_resources_dest }}/{{ item }}
+          --for=jsonpath={.status.connectionState.lastObservedState}=READY
+          --timeout={{ sno_mirror_catalog_timeout }}
+      loop: "{{ _sno_cluster_resources | select('match', '^cs-') | list }}"
+      changed_when: false
+
+    # The ClusterCatalog is the OLM v1 counterpart. Its unpacker (catalogd)
+    # may not trust the mirror CA the way the CatalogSource pods do — seen on
+    # a 5.0.1 cluster installed without additionalTrustBundlePolicy: Always,
+    # which this repo sets, so it is expected but not proven to work here
+    # (issue #13). Checked separately so a failure says what to do about it.
+    - name: Wait for the mirrored ClusterCatalogs to serve
+      ansible.builtin.command:
+        cmd: >-
+          oc wait -f {{ _sno_cluster_resources_dest }}/{{ item }}
+          --for=condition=Serving
+          --timeout={{ sno_mirror_catalog_timeout }}
+      loop: "{{ _sno_cluster_resources | select('match', '^cc-') | list }}"
+      register: _sno_clustercatalog_wait
+      changed_when: false
+      failed_when: false
+
+    - name: Assert the mirrored ClusterCatalogs serve
+      ansible.builtin.assert:
+        that:
+          - _sno_clustercatalog_wait.results | rejectattr('rc', 'equalto', 0) | list | length == 0
+        fail_msg: >-
+          {{ _sno_clustercatalog_wait.results | rejectattr('rc', 'equalto', 0)
+             | map(attribute='item') | join(', ') }} did not reach Serving within
+          {{ sno_mirror_catalog_timeout }}; the CatalogSources (OLM v0) are
+          fine. Check `oc get clustercatalog -o yaml`: if it reports
+          "x509: certificate signed by unknown authority", catalogd does not
+          trust the mirror CA. Add it via
+          image.config.openshift.io/cluster spec.additionalTrustedCA (a
+          ConfigMap in openshift-config keyed
+          {{ sno_mirror_registry_host }}..{{ sno_mirror_registry_port }}) and
+          report it on issue #13.

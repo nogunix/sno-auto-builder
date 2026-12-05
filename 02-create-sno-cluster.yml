@@ -151,3 +151,8 @@
         owner: "{{ sno_bastion_user }}"
         group: "{{ sno_bastion_user }}"
       become: true
+
+    # After the kubeconfig copy above: these run `oc` as the bastion user.
+    - name: Apply the disconnected post-install settings
+      ansible.builtin.import_tasks: tasks/post-install-disconnected.yml
+      when: sno_disconnected | bool
