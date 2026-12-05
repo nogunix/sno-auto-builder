@@ -30,6 +30,51 @@
       every run and lets the mirrored payload drift away from the
       openshift-install binary that builds the agent ISO.
 
+# oc-mirror v2 mirrors the head of every channel for a package listed without
+# `channels`, and every package of a catalog listed without `packages`. For
+# packages with long channel histories that multiplies the mirror: eight
+# packages from redhat-operator-index:v5.0 went from 124 images (pinned to
+# their default-channel heads) to 643 and a full 236 GB disk. Warn by default,
+# because an unpinned list is legal and sometimes intended; fail on request.
+- name: Find operator packages mirrored without a channel pin
+  ansible.builtin.set_fact:
+    _sno_unpinned_operators: >-
+      {% set ns = namespace(out=[]) -%}
+      {% for c in sno_mirror_operators -%}
+        {% if not (c.packages | default([])) -%}
+          {% set ns.out = ns.out + [c.catalog ~ ' (entire catalog)'] -%}
+        {% else -%}
+          {% for p in c.packages if not (p.channels | default([])) -%}
+            {% set ns.out = ns.out + [p.name] -%}
+          {% endfor -%}
+        {% endif -%}
+      {% endfor -%}
+      {{ ns.out }}
+
+- name: Warn about operator packages mirrored without a channel pin
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: sno_mirror_operators has no channel pin for
+      {{ _sno_unpinned_operators | join(', ') }}. oc-mirror then mirrors the
+      head of every channel (or, for an entire catalog, every package), which
+      can multiply the mirror size many times over. Pin each package to its
+      default channel with minVersion/maxVersion — see README, "Mirroring
+      operators".
+  when:
+    - _sno_unpinned_operators | length > 0
+    - not sno_mirror_require_pinned_operators | bool
+
+- name: Assert every mirrored operator package is pinned to a channel
+  ansible.builtin.assert:
+    that:
+      - _sno_unpinned_operators | length == 0
+    fail_msg: >-
+      sno_mirror_require_pinned_operators is true and sno_mirror_operators has
+      no channel pin for {{ _sno_unpinned_operators | join(', ') }}. Pin each
+      package to a channel with minVersion/maxVersion — see README, "Mirroring
+      operators".
+  when: sno_mirror_require_pinned_operators | bool
+
 # The agent ISO is built by the openshift-install binary that sno_cluster_version
 # selects, but the node installs from whatever was mirrored. If the two differ,
 # the node asks the registry for a release image that was never pushed and the
