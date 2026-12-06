@@ -24,6 +24,10 @@ ansible-playbook 03-expose-console.yml
 # Optional: run openshift-mcp-server on the host, pointed at the cluster
 ansible-playbook 04-deploy-mcp-server.yml
 
+# Optional: Red Hat OpenShift AI on the cluster (needs sno_rhoai_enabled: true
+# from the start — 01 asserts the OCP version and the LVMS disk)
+ansible-playbook 07-openshift-ai.yml
+
 # Tear everything down
 ansible-playbook 99-destroy-all.yml
 ```
@@ -64,7 +68,7 @@ shellcheck test/test-console.sh test/cycle-test.sh test/mock-run.sh test/mock-ru
 
 # 2. Syntax-check all playbooks
 ansible-playbook --syntax-check -i test/inventory \
-  01-infra-bastion.yml 02-create-sno-cluster.yml 03-expose-console.yml 99-destroy-all.yml
+  01-infra-bastion.yml 02-create-sno-cluster.yml 03-expose-console.yml 07-openshift-ai.yml 99-destroy-all.yml
 
 # 3. Render templates with default vars, then validate the generated .tf
 ansible-playbook test-render.yml          # writes to /tmp/sno-rendered
@@ -266,3 +270,12 @@ The bastion's management IP is deliberately **absent** from `vars.yml` — see t
   - **Template render + tofu validate**: renders all Jinja2 templates with default vars, then runs `tofu init -backend=false`, `tofu validate` and `tofu fmt -check -diff` on the generated `.tf` files (uses `opentofu/setup-opentofu@v1` with `tofu_wrapper: false`). Templates must therefore render *already formatted* — run `tofu fmt` on `/tmp/sno-rendered` and port any change back into the `.j2` source.
   - Test playbook is `test-render.yml` (repo root); minimal inventory for syntax check is `test/inventory`
 - **OCP version check** (`.github/workflows/ocp-version-check.yml`): runs weekly (Monday 00:00 UTC), fetches `stable`, `stable-5.0` and `stable-4.22`, verifies download URLs for `oc`/`openshift-install` in each plus `oc-mirror` at `sno_oc_mirror_version` (read from `vars.yml`), re-runs `ansible-lint`, and opens a GitHub issue (or adds a comment to an existing one) if anything fails
+
+## OpenShift AI (07-openshift-ai.yml)
+
+- **The version gate exists twice on purpose.** `01` checks `sno_cluster_version` against `sno_rhoai_supported_ocp` before anything is created (the default `stable` is 5.x, which RHOAI 3.4 does not support — finding that out after `02` costs two hours); `07` checks the live ClusterVersion, and also excludes 4.19.0–4.19.8, whose Service Mesh ignores the gateway's ClusterIP request so the dashboard waits for a LoadBalancer IP that bare metal never gives (article 7140413).
+- **The IdP stage runs before the Operator, and `verify` still restarts `kube-auth-proxy`.** On RHOAI 3.4 the proxy caches OAuth discovery at start-up; an IdP added afterwards leaves the dashboard in a redirect loop (solution 7143894). Do not reorder the plays.
+- **The node-size check is a lab floor, not the product minimum.** RHOAI documents 32 CPU / 128 GiB for SNO; `sno_rhoai_min_cpu` / `sno_rhoai_min_memory_gib` are deliberately lower and the success message says so. Keep that wording honest.
+- **LVMS devices are addressed by `/dev/disk/by-id/wwn-…`.** The extra disk in `master.tf.j2` (layout `single`, `sno_master_lvms_disk_size > 0`) carries `sno_master_lvms_disk_wwn` for that reason; the LVMS subscription channel is `stable-<cluster x.y>`.
+- **S3 is SeaweedFS, not MinIO.** MinIO images are no longer anonymously pullable from quay.io or Docker Hub. SeaweedFS has no S3 client in its image, so the bucket is created by a Job running `weed shell`; the Job is deleted and recreated on every run because Jobs are immutable.
+- **`test-render.yml` renders every RHOAI template** and asserts that the DSC manages exactly `sno_rhoai_components`, that LVMS follows the cluster minor and the WWN path, and that the LVMS disk only appears when sized.

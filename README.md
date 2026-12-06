@@ -427,6 +427,83 @@ sno_master_disk_size: 200 # more disk for persistent volumes
 
 The bastion VM (DNS, proxy, HAProxy, NFS, chrony) is lightweight and rarely needs more than the default 2 vCPU / 4 GB.
 
+## OpenShift AI
+
+`07-openshift-ai.yml` installs **Red Hat OpenShift AI (RHOAI) 3.x** on the
+cluster built by `01`/`02`. Connected installs only.
+
+What it sets up, in this order:
+
+| Stage (tag) | What | Why |
+| --- | --- | --- |
+| `preflight` | live OCP version and node size | RHOAI 3.4 supports OCP 4.19–4.20 only (4.19.9+) |
+| `idp` | htpasswd provider, `sno_rhoai_admin_user` as cluster-admin and in `rhods-admins` | `kubeadmin` cannot use RHOAI. Done **before** RHOAI: on 3.4 an IdP added later sends the dashboard into a redirect loop ([solution 7143894](https://access.redhat.com/solutions/7143894)) |
+| `lvms` | LVMS Operator + `LVMCluster` → default StorageClass `lvms-vg1` | the RHOAI Operator requires a default dynamic StorageClass |
+| `s3` | SeaweedFS (S3 API) + bucket in `rhoai-s3` | connections / pipelines / model storage need S3 |
+| `rhoai` | `rhods-operator` subscription | channel is checked against the catalog first |
+| `dsc` | `DataScienceCluster` (v2) with `sno_rhoai_components` Managed, everything else Removed | default: dashboard + workbenches |
+| `demo` | project `rhoai-demo` with an S3 connection | attach it to a workbench from the dashboard |
+| `verify` | DSC Ready, `kube-auth-proxy` restart, dashboard URL | |
+
+### Sizing — read this first
+
+RHOAI documents **32 CPUs / 128 GiB** for a single-node cluster. A
+16-thread / 64 GB host cannot meet that; running below it is **not a
+supported configuration**. The playbook checks the node against a lab floor
+instead (`sno_rhoai_min_cpu` / `sno_rhoai_min_memory_gib`, 12 / 40 GiB) and
+enables only the dashboard and workbenches by default. There is no supported
+accelerator on such a host (integrated GPUs are not covered by the AMD GPU
+Operator), so anything model-related runs on CPU.
+
+### Configuration
+
+```yaml
+# vars.yml
+sno_cluster_version: "4.20.42"     # NOT "stable" — that is 5.x, which RHOAI 3.4 does not support
+sno_master_vcpu: 14
+sno_master_memory: 48
+sno_master_lvms_disk_size: 100     # second disk for LVMS (layout "single")
+sno_rhoai_enabled: true
+sno_rhoai_admin_password: "..."    # ansible-vault
+sno_rhoai_s3_secret_key: "..."     # ansible-vault
+```
+
+With `sno_rhoai_enabled: true`, `01-infra-bastion.yml` refuses to start
+unless the version and the LVMS disk are right, so a wrong pin fails in
+seconds rather than after the two-hour install. With the `baremetal` layout,
+LVMS uses `data1` from `sno_master_disks` instead of an extra disk.
+
+The host needs `htpasswd` (`dnf install httpd-tools` / `apt install apache2-utils`).
+
+### Usage
+
+```bash
+ansible-playbook 01-infra-bastion.yml
+ansible-playbook 02-create-sno-cluster.yml
+ansible-playbook 03-expose-console.yml      # dashboard from the LAN
+ansible-playbook 07-openshift-ai.yml        # ~20–30 min
+
+# Re-run one stage
+ansible-playbook 07-openshift-ai.yml --tags dsc
+```
+
+To enable more components later, add them to `sno_rhoai_components` and run
+`--tags dsc`. `kserve` also needs the cert-manager Operator, and
+`kueue`/`ray`/`trainingoperator` need the Kueue and cert-manager Operators —
+`07` does not install those.
+
+The dashboard is exposed through an OpenShift Route (RHOAI 3.2+ default
+`ingressMode: OcpRoute`), so no MetalLB is needed; it lives under the same
+`*.apps` wildcard the console uses, which `03-expose-console.yml` already
+forwards.
+
+### Why SeaweedFS and not MinIO
+
+MinIO's images are no longer anonymously pullable (`quay.io/minio/minio` and
+`docker.io/minio/minio` both refuse). SeaweedFS is Apache-2.0, one image, and
+serves S3 on port 8333: in-cluster endpoint
+`http://seaweedfs.rhoai-s3.svc:8333`, and an edge Route `s3` for the host.
+
 ## Disconnected installs
 
 By default the cluster is **connected**: it reaches quay.io through the squid

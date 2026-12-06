@@ -1,0 +1,27 @@
+# Red Hat OpenShift AI Operator (07-openshift-ai.yml, tag rhoai).
+# AllNamespaces install into redhat-ods-operator, as the product docs do.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: redhat-ods-operator
+---
+apiVersion: operators.coreos.com/v1
+kind: OperatorGroup
+metadata:
+  name: rhods-operator
+  namespace: redhat-ods-operator
+---
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: rhods-operator
+  namespace: redhat-ods-operator
+spec:
+  name: rhods-operator
+  channel: "{{ sno_rhoai_channel }}"
+  source: redhat-operators
+  sourceNamespace: openshift-marketplace
+  installPlanApproval: Automatic
+{% if sno_rhoai_starting_csv | length > 0 %}
+  startingCSV: "{{ sno_rhoai_starting_csv }}"
+{% endif %}

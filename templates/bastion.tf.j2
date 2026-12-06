@@ -35,6 +35,26 @@ resource "libvirt_cloudinit_disk" "{{ sno_prefix }}_bastion0_cloudinit" {
         routes:
           - to: default
             via: {{ sno_gateway }}
+{#  NOTE: CentOS Stream 9's cloud-init rejects this whole network_config
+    ("Address default is not a valid ip network", from `to: default` above)
+    and falls back to DHCP profiles; helper_node.sh repairs nic-1 and
+    05-baremetal-day2.yml configures nic-2 and the VLAN with nmcli. The
+    lines below are kept for documentation and because changing the
+    rendered cloud-init would replace a running bastion. #}
+{% if sno_master_layout == 'baremetal' %}
+      nic-2:
+        match:
+          macaddress: "{{ sno_bastion_mac_storage }}"
+        addresses:
+          - {{ sno_storage_router_ip }}/{{ sno_storage_network.split('/')[1] }}
+          - {{ sno_storage_target_ip }}/32
+    vlans:
+      vlan{{ sno_mgmt_vlan_id }}:
+        id: {{ sno_mgmt_vlan_id }}
+        link: nic-1
+        addresses:
+          - {{ sno_mgmt_vlan_bastion_ip }}/{{ sno_mgmt_vlan_network.split('/')[1] }}
+{% endif %}
   EOS
 }
 
@@ -53,6 +73,18 @@ resource "libvirt_volume" "{{ sno_prefix }}_bastion0" {
   size           = {{ sno_bastion_disk_size }} * 1024 * 1024 * 1024
 }
 
+{% if sno_omr_data_disk_size | int > 0 %}
+# Separate data disk for the mirror registry.
+# SCSI with a fixed WWN so it shows up as /dev/disk/by-id/wwn-<wwn>, which is
+# what tasks/omr-registry.yml formats and puts into fstab.
+resource "libvirt_volume" "{{ sno_prefix }}_bastion0_data" {
+  name   = "{{ sno_prefix }}_bastion0_data.qcow2"
+  pool   = libvirt_pool.default.name
+  format = "qcow2"
+  size   = {{ sno_omr_data_disk_size }} * 1024 * 1024 * 1024
+}
+
+{% endif %}
 resource "libvirt_domain" "{{ sno_prefix }}_bastion0" {
   name      = "{{ sno_prefix }}_bastion0"
   vcpu      = {{ sno_bastion_vcpu }}
@@ -73,11 +105,26 @@ resource "libvirt_domain" "{{ sno_prefix }}_bastion0" {
     network_id = libvirt_network.{{ sno_prefix }}_network.id
     mac        = "{{ sno_bastion_mac_sno }}"
   }
+{% if sno_master_layout == 'baremetal' %}
+
+  network_interface {
+    network_id = libvirt_network.{{ sno_prefix }}_storage.id
+    mac        = "{{ sno_bastion_mac_storage }}"
+  }
+{% endif %}
 
   disk {
     volume_id = libvirt_volume.{{ sno_prefix }}_bastion0.id
     scsi      = true
   }
+{% if sno_omr_data_disk_size | int > 0 %}
+
+  disk {
+    volume_id = libvirt_volume.{{ sno_prefix }}_bastion0_data.id
+    scsi      = true
+    wwn       = "{{ sno_omr_data_disk_wwn }}"
+  }
+{% endif %}
 
   cloudinit = libvirt_cloudinit_disk.{{ sno_prefix }}_bastion0_cloudinit.id
 

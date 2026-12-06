@@ -69,6 +69,76 @@ sno_interface: "enp1s0"
 sno_api_vip: "192.168.10.100"
 sno_ingress_vip: "192.168.10.101"
 
+# ------------------------------------------------------------------------------
+# Bare-metal-like master layout
+# ------------------------------------------------------------------------------
+# "single"    — one NIC, one data disk (default; everything above applies).
+# "baremetal" — three NICs and three disks, simulating bare-metal physical
+#               nodes:
+#                 NIC1 + NIC2 on sno_network -> bond0 (active-backup). The
+#                   machine network rides bond0 untagged; VLAN-tagged frames
+#                   pass the libvirt Linux bridge untouched, so bond0 is a
+#                   "trunk" and VLAN sno_mgmt_vlan_id can be added on it.
+#                 NIC3 on the isolated storage network -> left unconfigured at
+#                   install time, configured day 2 with NMState.
+#                 Disks: the install target is deliberately NOT the first SCSI
+#                   disk, so `deviceName: /dev/sda` would pick the wrong one;
+#                   the agent-config selects it by WWN instead.
+#               sno_interface / sno_master_mac are then unused; the per-NIC
+#               values below apply.
+sno_master_layout: "single"
+sno_master_nics:
+  - {name: eno1, mac: "52:54:00:26:a1:10", network: sno}       # bond0 port
+  - {name: eno2, mac: "52:54:00:26:a1:11", network: sno}       # bond0 port
+  - {name: eno3, mac: "52:54:00:26:a1:12", network: storage}   # storage segment
+sno_master_bond_name: "bond0"
+sno_master_bond_mode: "active-backup"
+sno_master_disks:
+  - {name: data1, size: 40, wwn: "0x5000c500a1b2c311"}
+  - {name: root, size: 120, wwn: "0x5000c500a1b2c312"}
+  - {name: data2, size: 20, wwn: "0x5000c500a1b2c313"}
+sno_master_root_device_hints:
+  wwn: "0x5000c500a1b2c312"
+
+# Storage segment (layout "baremetal"): an isolated libvirt network with no
+# host address. The bastion sits on it as the "storage router"
+# (sno_storage_router_ip) and owns the iSCSI portal address in a *different*
+# subnet (sno_storage_target_ip), so the node can only reach the target
+# through a static route only.
+sno_storage_network: "192.168.30.0/24"
+sno_storage_router_ip: "192.168.30.1"
+sno_storage_master_ip: "192.168.30.10"
+sno_storage_worker_ip: "192.168.30.20"
+sno_storage_target_net: "192.168.31.0/24"
+sno_storage_target_ip: "192.168.31.5"
+sno_bastion_mac_storage: "52:54:00:26:a1:03"
+sno_iscsi_iqn: "iqn.2026-11.com.example:storage.lun0"
+sno_iscsi_lun_size: "5G"
+# Management VLAN carried tagged on the cluster network / bond0.
+sno_mgmt_vlan_id: 20
+sno_mgmt_vlan_network: "192.168.120.0/24"
+sno_mgmt_vlan_bastion_ip: "192.168.120.2"
+sno_mgmt_vlan_master_ip: "192.168.120.10"
+sno_mgmt_vlan_worker_ip: "192.168.120.20"
+
+# Worker added day 2 by 06-add-worker.yml (oc adm node-image create, no
+# Machine API). Same NIC shape as the master.
+sno_worker_name: "worker0"
+sno_worker_ip: "192.168.10.20"
+sno_worker_vcpu: 4
+sno_worker_memory: 12
+sno_worker_disk_size: 100
+sno_worker_nics:
+  - {name: eno1, mac: "52:54:00:26:a1:20", network: sno}
+  - {name: eno2, mac: "52:54:00:26:a1:21", network: sno}
+  - {name: eno3, mac: "52:54:00:26:a1:22", network: storage}
+sno_worker_dir: "{{ sno_tf_dir }}/worker"
+# Put the management VLAN into the worker's boot-time NMState (true) or leave
+# it to a NodeNetworkConfigurationPolicy later (false).
+sno_worker_vlan_at_boot: true
+# Let the playbook approve CSRs until the node is Ready.
+sno_worker_approve_csrs: false
+
 # NTP sources handed to the node through agent-config.yaml. The bastion already
 # runs chrony and opens the ntp service in firewalld (helper_node.sh.j2); this
 # is what actually points the cluster at it. Without it the node has no
@@ -209,9 +279,137 @@ sno_mirror_image_sources:
     mirrors:
       - "{{ sno_mirror_registry }}/openshift/release"
 
+# ------------------------------------------------------------------------------
+# Registry and mirroring flavour
+# ------------------------------------------------------------------------------
+# "distribution" — the Docker Distribution registry above (default).
+# "omr"          — mirror registry for Red Hat OpenShift 2.x from its offline
+#                  bundle (tasks/omr-registry.yml).
+#                  OMR is supported on RHEL 8/9 only; the bastion here is
+#                  CentOS Stream 9. Needs sno_bastion_memory >= 6 and a
+#                  password of 8+ characters. The OMR admin user is
+#                  sno_mirror_registry_user (set it to e.g. "init").
+sno_mirror_registry_type: "distribution"
+sno_omr_bundle_url: "https://github.com/quay/mirror-registry/releases/download/v2.0.12/mirror-registry-offline.tar.gz"
+# Path on the host of an already-downloaded bundle; empty = download on the bastion.
+sno_omr_bundle_local: ""
+# Where OMR, the carried archive and the d2m cache live on the bastion.
+sno_omr_root: "/data"
+# GB; > 0 attaches a dedicated SCSI data disk to the bastion and mounts it on
+# sno_omr_root by its /dev/disk/by-id name (guide §3.1). 0 = use the root disk.
+sno_omr_data_disk_size: 0
+sno_omr_data_disk_wwn: "0x5000c500a1b2c301"
+sno_omr_data_disk_byid: "/dev/disk/by-id/wwn-{{ sno_omr_data_disk_wwn }}"
+# --targetHostname for `mirror-registry install`; empty = installer default.
+sno_omr_target_hostname: "localhost"
+
+# "m2m"   — mirror-to-mirror from the host straight into the registry (default).
+# "m2d2m" — mirror-to-disk on the host, carry the archive to the bastion,
+#           disk-to-mirror from there (guide §2.5 / §4.1). Currently only
+#           together with sno_mirror_registry_type: "omr" (it reuses the
+#           bastion's /root authfile and sno_omr_root).
+sno_mirror_workflow: "m2m"
+# false (default): every m2d run produces a FULL archive (earlier
+# working-dir/.history/ is removed first). true: keep the history, so the
+# archive holds only what changed since the last run (guide §2.7 "差分の持ち込み").
+sno_mirror_m2d_incremental: false
+# false: skip m2d/carry/d2m (registry already filled), just refetch cluster-resources.
+sno_mirror_m2d2m_run: true
+# Disk-to-mirror parallelism. The guide prescribes 1/1 for OMR 2.x (KB 7146838).
+sno_mirror_parallel_images: 1
+sno_mirror_parallel_layers: 1
+
 # Escape hatch: pin the exact release image `openshift-install` pulls when
 # building the agent ISO. Leave empty to let the installer resolve it.
 sno_release_image_override: ""
+
+# ==============================================================================
+# Red Hat OpenShift AI — 07-openshift-ai.yml (connected installs only)
+# ==============================================================================
+# false — nothing below is used; the cluster is built exactly as before.
+# true  — 01-infra-bastion.yml asserts, before anything is created, that the
+#         cluster version is one RHOAI supports and that the master has a data
+#         disk for LVMS; 07-openshift-ai.yml then adds the htpasswd IdP, LVMS
+#         (default StorageClass), an in-cluster S3 (SeaweedFS), the RHOAI
+#         Operator and a DataScienceCluster.
+#
+# Sizing. RHOAI 3.4 documents 32 CPUs / 128 GiB for a single-node cluster.
+# A lab host such as a 16-thread / 64 GB mini PC cannot meet that, and 07
+# does not pretend otherwise: it checks the node against the lab floor below
+# instead, and enables only the components in sno_rhoai_components. Running
+# under the documented minimum is not a supported configuration. A workable
+# split on a 16-thread / 64 GB host:
+#   sno_cluster_version: "4.20.42"   (RHOAI 3.4 supports OCP 4.19 – 4.20)
+#   sno_master_vcpu: 14
+#   sno_master_memory: 48
+#   sno_master_lvms_disk_size: 100
+sno_rhoai_enabled: false
+
+# OCP x.y releases RHOAI accepts. Checked twice: against sno_cluster_version
+# in 01 (seconds in, instead of after a two-hour install of 5.x — the
+# "stable" default) and against the live ClusterVersion in 07.
+# 4.19.0 – 4.19.8 are excluded separately: their Service Mesh ignores the
+# ClusterIP request of the data-science gateway, so the dashboard ends up
+# behind a LoadBalancer that never gets an IP on bare metal (article 7140413).
+sno_rhoai_supported_ocp: ["4.19", "4.20"]
+
+# Lab floor for the node, checked in 07 against the node's capacity.
+sno_rhoai_min_cpu: 12
+sno_rhoai_min_memory_gib: 40
+
+# RHOAI Operator subscription. 07 fails with the list of real channels if
+# this one is not in the catalog. "stable" always exists.
+sno_rhoai_channel: "stable"
+# Optional exact CSV, e.g. "rhods-operator.3.4.6". Empty = channel head.
+sno_rhoai_starting_csv: ""
+
+# DataScienceCluster components set to Managed; every other component in the
+# v2 schema is Removed. Dashboard + workbenches is the smallest useful set.
+# kserve additionally needs cert-manager, kueue/ray/trainingoperator need the
+# Kueue and cert-manager Operators — 07 does not install those.
+sno_rhoai_components:
+  - dashboard
+  - workbenches
+sno_rhoai_workbench_namespace: "rhods-notebooks"
+
+# Dashboard login. kubeadmin is not allowed to use RHOAI, so 07 adds an
+# htpasswd identity provider with this user, makes it cluster-admin and puts
+# it into rhods-admins (the RHOAI admin group). Needs `htpasswd` on the host
+# (httpd-tools / apache2-utils).
+# [CHANGE] sno_rhoai_admin_password — store it with ansible-vault.
+sno_rhoai_admin_user: "rhoai-admin"
+sno_rhoai_admin_password: "rhoai-admin"
+sno_rhoai_admin_group: "rhods-admins"
+
+# LVMS: the RHOAI Operator requires a default StorageClass with dynamic
+# provisioning, and an SNO has none. LVMS cannot use the install disk, so the
+# master needs a second disk. Layout "single": sno_master_lvms_disk_size > 0
+# adds one, addressed by WWN. Layout "baremetal": point
+# sno_rhoai_lvms_devices at one of sno_master_disks instead (data1 by default).
+sno_master_lvms_disk_size: 0
+sno_master_lvms_disk_wwn: "0x5000c500a1b2c321"
+sno_rhoai_lvms_devices: >-
+  {{ ['/dev/disk/by-id/wwn-' ~ (sno_master_disks | selectattr('name', 'equalto', 'data1') | map(attribute='wwn') | first)]
+     if sno_master_layout == 'baremetal'
+     else ['/dev/disk/by-id/wwn-' ~ sno_master_lvms_disk_wwn] }}
+sno_rhoai_lvms_device_class: "vg1"
+
+# In-cluster S3 for connections, pipelines and model storage. MinIO is not
+# used: its images are no longer publicly pullable (quay.io/minio/minio and
+# docker.io/minio/minio both refuse anonymous pulls). SeaweedFS is
+# Apache-2.0 and published on Docker Hub — one anonymous pull per install,
+# well inside the rate limit.
+sno_rhoai_s3_enabled: true
+sno_rhoai_s3_namespace: "rhoai-s3"
+sno_rhoai_s3_image: "docker.io/chrislusf/seaweedfs:4.55"
+sno_rhoai_s3_storage: "50Gi"
+sno_rhoai_s3_bucket: "rhoai"
+# [CHANGE] sno_rhoai_s3_secret_key — store it with ansible-vault.
+sno_rhoai_s3_access_key: "rhoai"
+sno_rhoai_s3_secret_key: "rhoai-s3-secret"
+# Data science project created with an S3 connection to the bucket above.
+# Empty = do not create one.
+sno_rhoai_demo_project: "rhoai-demo"
 
 # openshift-mcp-server — used by 04-deploy-mcp-server.yml
 # The pod runs on this host with hostNetwork, so sno_mcp_port is a host port and

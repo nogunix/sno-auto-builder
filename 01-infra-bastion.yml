@@ -118,6 +118,24 @@
       ansible.builtin.import_tasks: tasks/mirror-ca.yml
       when: sno_disconnected | bool
 
+    # OpenShift AI only accepts some OCP releases, and the default
+    # sno_cluster_version ("stable") is 5.x. Catch that here, not after the
+    # two-hour install in 02.
+    - name: Assert the cluster can take OpenShift AI (sno_rhoai_enabled)
+      ansible.builtin.assert:
+        that:
+          - not (sno_disconnected | bool)
+          - _ver.split('.')[:2] | join('.') in sno_rhoai_supported_ocp
+          - sno_master_layout == 'baremetal' or sno_master_lvms_disk_size | int > 0
+        fail_msg: >-
+          sno_rhoai_enabled needs a connected install, sno_cluster_version in
+          {{ sno_rhoai_supported_ocp }} (got "{{ sno_cluster_version }}"), and a
+          data disk for LVMS (sno_master_lvms_disk_size > 0, or the baremetal
+          layout). See the OpenShift AI section of vars.yml.
+      vars:
+        _ver: "{{ sno_cluster_version | regex_replace('^[a-z]+-', '') }}"
+      when: sno_rhoai_enabled | bool
+
     - name: Remove legacy standalone .tf files superseded by infra.tf
       ansible.builtin.file:
         path: "{{ sno_tf_dir }}/{{ item }}"
@@ -249,7 +267,17 @@
     # come up on a re-run too, where the bastion is already configured.
     - name: Run the mirror registry on the bastion
       ansible.builtin.import_tasks: tasks/mirror-registry.yml
-      when: sno_disconnected | bool
+      when:
+        - sno_disconnected | bool
+        - sno_mirror_registry_type == 'distribution'
+
+    # Alternative: mirror registry for Red Hat OpenShift (OMR) 2.x from its
+    # offline bundle, installed with an explicit data disk and custom CA.
+    - name: Install mirror registry for Red Hat OpenShift on the bastion
+      ansible.builtin.import_tasks: tasks/omr-registry.yml
+      when:
+        - sno_disconnected | bool
+        - sno_mirror_registry_type == 'omr'
 
   handlers:
     # Notified by tasks/mirror-registry.yml when the certificate or the Quadlet
