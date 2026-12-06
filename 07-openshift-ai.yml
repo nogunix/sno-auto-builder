@@ -28,9 +28,9 @@
     - name: Validate that the RHOAI admin password is set and changed from the default
       ansible.builtin.set_fact:
         _sno_rhoai_password_ok: >-
-          {{ (sno_rhoai_admin_password is string)
-             and (sno_rhoai_admin_password | trim | length > 0)
-             and (sno_rhoai_admin_password != 'rhoai-admin') }}
+          {{ (sno_rhoai_admin_password is not none)
+             and ((sno_rhoai_admin_password | string | trim | length) > 0)
+             and ((sno_rhoai_admin_password | string) != 'rhoai-admin') }}
       no_log: true
 
     - name: Assert the configuration can take OpenShift AI
