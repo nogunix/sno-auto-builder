@@ -1,0 +1,423 @@
+---
+# Red Hat OpenShift AI on the SNO built by 01/02 (connected installs only).
+#
+# Order matters:
+#   1. preflight — live cluster version and node size against RHOAI's limits
+#   2. idp       — htpasswd identity provider + admin user, BEFORE RHOAI: on
+#                  3.4, adding an IdP after the dashboard is up leaves it in a
+#                  redirect loop until kube-auth-proxy restarts (solution
+#                  7143894). The verify stage restarts it anyway.
+#   3. lvms      — LVMS Operator + LVMCluster -> default StorageClass, which
+#                  the RHOAI Operator requires
+#   4. s3        — SeaweedFS (S3 API) in the cluster + bucket
+#   5. rhoai     — RHOAI Operator subscription
+#   6. dsc       — DataScienceCluster with sno_rhoai_components Managed
+#   7. demo      — a data science project with an S3 connection
+#   8. verify    — DSC Ready, dashboard route, summary
+#
+# Tags: preflight, idp, lvms, s3, rhoai, dsc, demo, verify
+- name: OpenShift AI - preflight
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  tags: always
+  environment:
+    KUBECONFIG: "{{ sno_manifests_dir }}/auth/kubeconfig"
+  tasks:
+    - name: Assert the configuration can take OpenShift AI
+      ansible.builtin.assert:
+        that:
+          - sno_rhoai_enabled | bool
+          - not (sno_disconnected | bool)
+          - sno_rhoai_components | length > 0
+        fail_msg: >-
+          07-openshift-ai.yml needs sno_rhoai_enabled=true, a connected install
+          (sno_disconnected=false) and at least one entry in sno_rhoai_components.
+
+    - name: Read the cluster version
+      ansible.builtin.command:
+        cmd: oc get clusterversion version -o jsonpath={.status.desired.version}
+      register: _sno_ocp_version
+      changed_when: false
+
+    - name: Set the cluster x.y fact
+      ansible.builtin.set_fact:
+        _sno_ocp_xy: "{{ _sno_ocp_version.stdout.split('.')[:2] | join('.') }}"
+        _sno_ocp_z: "{{ _sno_ocp_version.stdout.split('.')[2] | regex_replace('[^0-9].*$', '') | int }}"
+
+    # 4.19.0 – 4.19.8: Service Mesh ignores the gateway's ClusterIP request,
+    # so the dashboard sits behind a LoadBalancer that never gets an address
+    # on bare metal (article 7140413).
+    - name: Assert RHOAI supports this OCP release
+      ansible.builtin.assert:
+        that:
+          - _sno_ocp_xy in sno_rhoai_supported_ocp
+          - not (_sno_ocp_xy == '4.19' and _sno_ocp_z | int < 9)
+        fail_msg: >-
+          OCP {{ _sno_ocp_version.stdout }} is not in sno_rhoai_supported_ocp
+          {{ sno_rhoai_supported_ocp }} (4.19 needs 4.19.9 or later). Rebuild
+          with e.g. sno_cluster_version: "4.20.42".
+
+    - name: Read the node's capacity
+      ansible.builtin.command:
+        cmd: >-
+          oc get nodes -o jsonpath='{range .items[*]}{.status.capacity.cpu}{" "}{.status.capacity.memory}{"\n"}{end}'
+      register: _sno_node_capacity
+      changed_when: false
+
+    # Capacity rather than allocatable: allocatable already subtracts the
+    # system reservation, so it would make the floor look higher than the VM.
+    - name: Assert the node meets the lab floor
+      vars:
+        _first: "{{ _sno_node_capacity.stdout_lines[0].split() }}"
+        _cpu: "{{ _first[0] | int }}"
+        _mem_gib: "{{ (_first[1] | regex_replace('Ki$', '') | int / 1048576) | round(1) }}"
+      ansible.builtin.assert:
+        that:
+          - _cpu | int >= sno_rhoai_min_cpu | int
+          - _mem_gib | float >= sno_rhoai_min_memory_gib | float
+        fail_msg: >-
+          The node has {{ _cpu }} CPUs / {{ _mem_gib }} GiB; the lab floor is
+          {{ sno_rhoai_min_cpu }} / {{ sno_rhoai_min_memory_gib }} GiB (RHOAI documents
+          32 / 128 GiB for SNO). Raise sno_master_vcpu / sno_master_memory and
+          rebuild, or lower the floor deliberately.
+        success_msg: >-
+          Node: {{ _cpu }} CPUs / {{ _mem_gib }} GiB. Below RHOAI's documented SNO
+          minimum (32 / 128 GiB) — a lab, not a supported configuration.
+
+- name: OpenShift AI - htpasswd identity provider and admin user
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  tags: idp
+  environment:
+    KUBECONFIG: "{{ sno_manifests_dir }}/auth/kubeconfig"
+  tasks:
+    - name: Check that htpasswd is available (httpd-tools / apache2-utils)
+      ansible.builtin.shell:
+        cmd: command -v htpasswd
+        executable: /bin/bash
+      changed_when: false
+
+    # bcrypt (-B): the hash OpenShift's htpasswd provider documents.
+    - name: Generate the htpasswd entry
+      ansible.builtin.command:
+        argv: [htpasswd, -nbB, "{{ sno_rhoai_admin_user }}", "{{ sno_rhoai_admin_password }}"]
+      register: _sno_htpasswd
+      changed_when: false
+      no_log: true
+
+    - name: Create or update the htpasswd secret
+      ansible.builtin.shell:
+        cmd: >-
+          set -o pipefail;
+          oc create secret generic htpass-secret -n openshift-config
+          --from-file=htpasswd=/dev/stdin --dry-run=client -o yaml
+          | oc apply -f -
+        stdin: "{{ _sno_htpasswd.stdout }}"
+        executable: /bin/bash
+      changed_when: true
+      no_log: true
+
+    - name: Read the configured identity providers
+      ansible.builtin.command:
+        cmd: oc get oauth cluster -o jsonpath={.spec.identityProviders[*].name}
+      register: _sno_idps
+      changed_when: false
+
+    # Merge, not replace: keep any provider someone added by hand.
+    - name: Add the htpasswd provider to the OAuth config
+      vars:
+        _idp:
+          name: sno-htpasswd
+          mappingMethod: claim
+          type: HTPasswd
+          htpasswd:
+            fileData:
+              name: htpass-secret
+      ansible.builtin.command:
+        cmd: >-
+          oc patch oauth cluster --type=json -p
+          '{{ [{"op": "add", "path": "/spec/identityProviders" ~ ("/-" if _sno_idps.stdout | length > 0 else ""),
+                "value": (_idp if _sno_idps.stdout | length > 0 else [_idp])}] | to_json }}'
+      when: "'sno-htpasswd' not in _sno_idps.stdout.split()"
+      changed_when: true
+
+    - name: Make the admin user cluster-admin
+      ansible.builtin.command:
+        cmd: oc adm policy add-cluster-role-to-user cluster-admin {{ sno_rhoai_admin_user }}
+      register: _sno_crb
+      changed_when: "'added' in _sno_crb.stdout"
+
+    - name: Create the RHOAI admin group if missing
+      ansible.builtin.command:
+        cmd: oc adm groups new {{ sno_rhoai_admin_group }}
+      register: _sno_group
+      changed_when: _sno_group.rc == 0
+      failed_when: _sno_group.rc != 0 and 'AlreadyExists' not in _sno_group.stderr and 'already exists' not in _sno_group.stderr
+
+    - name: Add the admin user to the RHOAI admin group
+      ansible.builtin.command:
+        cmd: oc adm groups add-users {{ sno_rhoai_admin_group }} {{ sno_rhoai_admin_user }}
+      changed_when: true
+
+    # Best effort: right after the patch the operator may not have flipped to
+    # Progressing yet. The dashboard is minutes away, which covers the gap.
+    - name: Wait for the authentication operator to roll out the new provider
+      ansible.builtin.command:
+        cmd: >-
+          oc wait co/authentication --for=condition=Progressing=False --timeout=30s
+      register: _sno_auth_co
+      until: _sno_auth_co.rc == 0
+      retries: 20
+      delay: 15
+      changed_when: false
+
+- name: OpenShift AI - LVMS default StorageClass
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  tags: lvms
+  environment:
+    KUBECONFIG: "{{ sno_manifests_dir }}/auth/kubeconfig"
+  tasks:
+    - name: Apply the LVMS Operator subscription
+      ansible.builtin.command:
+        cmd: oc apply -f -
+        stdin: "{{ lookup('ansible.builtin.template', 'templates/lvms-operator.yaml.j2') }}"
+      changed_when: true
+
+    - name: Wait for the LVMS CSV to succeed
+      ansible.builtin.command:
+        cmd: >-
+          oc get csv -n openshift-storage
+          -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.phase}{"\n"}{end}'
+      register: _sno_lvms_csv
+      until: _sno_lvms_csv.stdout is search('lvms-operator\S* Succeeded')
+      retries: 60
+      delay: 15
+      changed_when: false
+
+    - name: Apply the LVMCluster
+      ansible.builtin.command:
+        cmd: oc apply -f -
+        stdin: "{{ lookup('ansible.builtin.template', 'templates/lvmcluster.yaml.j2') }}"
+      changed_when: true
+
+    - name: Wait for the LVMCluster to become Ready
+      ansible.builtin.command:
+        cmd: oc get lvmcluster lvmcluster -n openshift-storage -o jsonpath={.status.state}
+      register: _sno_lvm_state
+      until: _sno_lvm_state.stdout == 'Ready'
+      retries: 40
+      delay: 15
+      changed_when: false
+
+    - name: Assert the LVMS StorageClass is the cluster default
+      ansible.builtin.command:
+        cmd: >-
+          oc get storageclass lvms-{{ sno_rhoai_lvms_device_class }}
+          -o jsonpath='{.metadata.annotations.storageclass\.kubernetes\.io/is-default-class}'
+      register: _sno_sc_default
+      changed_when: false
+      failed_when: _sno_sc_default.stdout != 'true'
+
+- name: OpenShift AI - in-cluster S3 (SeaweedFS)
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  tags: s3
+  environment:
+    KUBECONFIG: "{{ sno_manifests_dir }}/auth/kubeconfig"
+  tasks:
+    - name: Deploy SeaweedFS and the S3 route
+      ansible.builtin.command:
+        cmd: oc apply -f -
+        stdin: "{{ lookup('ansible.builtin.template', 'templates/rhoai-s3.yaml.j2') }}"
+      when: sno_rhoai_s3_enabled | bool
+      changed_when: true
+      no_log: true
+
+    - name: Wait for SeaweedFS to become available
+      ansible.builtin.command:
+        cmd: oc rollout status deploy/seaweedfs -n {{ sno_rhoai_s3_namespace }} --timeout=60s
+      register: _sno_s3_rollout
+      until: _sno_s3_rollout.rc == 0
+      retries: 15
+      delay: 10
+      when: sno_rhoai_s3_enabled | bool
+      changed_when: false
+
+    - name: Remove the previous bucket job
+      ansible.builtin.command:
+        cmd: oc delete job seaweedfs-create-bucket -n {{ sno_rhoai_s3_namespace }} --ignore-not-found
+      when: sno_rhoai_s3_enabled | bool
+      changed_when: false
+
+    - name: Create the bucket
+      ansible.builtin.command:
+        cmd: oc apply -f -
+        stdin: "{{ lookup('ansible.builtin.template', 'templates/rhoai-s3-bucket-job.yaml.j2') }}"
+      when: sno_rhoai_s3_enabled | bool
+      changed_when: true
+
+    - name: Wait for the bucket job to complete
+      ansible.builtin.command:
+        cmd: oc wait job/seaweedfs-create-bucket -n {{ sno_rhoai_s3_namespace }} --for=condition=Complete --timeout=300s
+      when: sno_rhoai_s3_enabled | bool
+      changed_when: false
+
+- name: OpenShift AI - Operator
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  tags: rhoai
+  environment:
+    KUBECONFIG: "{{ sno_manifests_dir }}/auth/kubeconfig"
+  tasks:
+    # A wrong channel only shows up as a Subscription that never resolves;
+    # check it against the catalog and fail with the real list instead.
+    - name: Read the rhods-operator channels from the catalog
+      ansible.builtin.command:
+        cmd: oc get packagemanifest rhods-operator -n openshift-marketplace -o jsonpath={.status.channels[*].name}
+      register: _sno_rhoai_channels
+      until: _sno_rhoai_channels.rc == 0
+      retries: 20
+      delay: 15
+      changed_when: false
+
+    - name: Assert the configured channel exists
+      ansible.builtin.assert:
+        that:
+          - sno_rhoai_channel in _sno_rhoai_channels.stdout.split()
+        fail_msg: >-
+          sno_rhoai_channel "{{ sno_rhoai_channel }}" is not in the catalog.
+          Available: {{ _sno_rhoai_channels.stdout }}
+
+    - name: Apply the RHOAI Operator subscription
+      ansible.builtin.command:
+        cmd: oc apply -f -
+        stdin: "{{ lookup('ansible.builtin.template', 'templates/rhoai-operator.yaml.j2') }}"
+      changed_when: true
+
+    - name: Wait for the RHOAI CSV to succeed
+      ansible.builtin.command:
+        cmd: >-
+          oc get csv -n redhat-ods-operator
+          -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.phase}{"\n"}{end}'
+      register: _sno_rhoai_csv
+      until: _sno_rhoai_csv.stdout is search('rhods-operator\S* Succeeded')
+      retries: 80
+      delay: 15
+      changed_when: false
+
+    # The Operator creates the default DSCInitialization itself; the
+    # DataScienceCluster must not be applied before the CRD is served.
+    - name: Wait for the DataScienceCluster CRD
+      ansible.builtin.command:
+        cmd: oc wait crd/datascienceclusters.datasciencecluster.opendatahub.io --for=condition=Established --timeout=30s
+      register: _sno_dsc_crd
+      until: _sno_dsc_crd.rc == 0
+      retries: 20
+      delay: 15
+      changed_when: false
+
+- name: OpenShift AI - DataScienceCluster
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  tags: dsc
+  environment:
+    KUBECONFIG: "{{ sno_manifests_dir }}/auth/kubeconfig"
+  tasks:
+    - name: Apply the DataScienceCluster
+      ansible.builtin.command:
+        cmd: oc apply -f -
+        stdin: "{{ lookup('ansible.builtin.template', 'templates/rhoai-dsc.yaml.j2') }}"
+      changed_when: true
+
+    - name: Wait for the DataScienceCluster to become Ready
+      ansible.builtin.command:
+        cmd: oc get datasciencecluster default-dsc -o jsonpath={.status.phase}
+      register: _sno_dsc_phase
+      until: _sno_dsc_phase.stdout == 'Ready'
+      retries: 80
+      delay: 15
+      changed_when: false
+
+- name: OpenShift AI - demo project with an S3 connection
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  tags: demo
+  environment:
+    KUBECONFIG: "{{ sno_manifests_dir }}/auth/kubeconfig"
+  tasks:
+    - name: Create the demo project and its S3 connection
+      ansible.builtin.command:
+        cmd: oc apply -f -
+        stdin: "{{ lookup('ansible.builtin.template', 'templates/rhoai-demo-project.yaml.j2') }}"
+      when:
+        - sno_rhoai_demo_project | length > 0
+        - sno_rhoai_s3_enabled | bool
+        - "'dashboard' in sno_rhoai_components"
+      changed_when: true
+      no_log: true
+
+- name: OpenShift AI - verify
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  tags: verify
+  environment:
+    KUBECONFIG: "{{ sno_manifests_dir }}/auth/kubeconfig"
+  tasks:
+    - name: Assert the DataScienceCluster is still Ready
+      ansible.builtin.command:
+        cmd: oc get datasciencecluster default-dsc -o json
+      register: _sno_dsc_json
+      changed_when: false
+      failed_when: >-
+        (_sno_dsc_json.stdout | from_json).status.phase | default('') != 'Ready'
+
+    # Solution 7143894: kube-auth-proxy caches the OAuth discovery it saw at
+    # start-up. Harmless when the IdP was already there, required when not.
+    - name: Restart kube-auth-proxy so it picks up the identity provider
+      ansible.builtin.command:
+        cmd: oc rollout restart deployment/kube-auth-proxy -n openshift-ingress
+      register: _sno_kap
+      changed_when: _sno_kap.rc == 0
+      failed_when: false
+      when: "'dashboard' in sno_rhoai_components"
+
+    - name: Find the dashboard URL
+      ansible.builtin.shell:
+        cmd: >-
+          set -o pipefail;
+          oc get route -A -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.spec.host}{"\n"}{end}'
+          | awk '$1 == "openshift-ingress" || $1 == "redhat-ods-applications" {print $2}'
+          | grep -v '^$' | head -1
+        executable: /bin/bash
+      register: _sno_dashboard_host
+      changed_when: false
+      failed_when: false
+      when: "'dashboard' in sno_rhoai_components"
+
+    - name: Summary
+      ansible.builtin.debug:
+        msg:
+          - "Dashboard : https://{{ _sno_dashboard_host.stdout | default('') | trim }}"
+          - "Login     : {{ sno_rhoai_admin_user }} (provider sno-htpasswd)"
+          - "S3        : http://seaweedfs.{{ sno_rhoai_s3_namespace }}.svc:8333 bucket={{ sno_rhoai_s3_bucket }}"
+          - "Components: {{ sno_rhoai_components | join(', ') }}"
+          - >-
+            Reaching the dashboard from the LAN needs the apps wildcard to
+            resolve to the host (03-expose-console.yml / README "Web Console").

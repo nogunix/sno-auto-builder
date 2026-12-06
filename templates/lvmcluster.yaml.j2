@@ -1,0 +1,24 @@
+# One device class, marked default: LVMS then annotates its StorageClass
+# (lvms-<device class>) as the cluster default, which is what the RHOAI
+# Operator requires. Devices are listed by /dev/disk/by-id path so that a
+# reordered SCSI bus cannot hand LVMS the install disk.
+apiVersion: lvm.topolvm.io/v1alpha1
+kind: LVMCluster
+metadata:
+  name: lvmcluster
+  namespace: openshift-storage
+spec:
+  storage:
+    deviceClasses:
+      - name: {{ sno_rhoai_lvms_device_class }}
+        default: true
+        fstype: xfs
+        deviceSelector:
+          paths:
+{% for _p in sno_rhoai_lvms_devices %}
+            - "{{ _p }}"
+{% endfor %}
+        thinPoolConfig:
+          name: thin-pool-1
+          sizePercent: 90
+          overprovisionRatio: 10
