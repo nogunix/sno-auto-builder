@@ -29,6 +29,10 @@
       ansible.builtin.set_fact:
         _sno_rhoai_password_ok: >-
           {{ (sno_rhoai_admin_password is not none)
+             and (sno_rhoai_admin_password is not boolean)
+             and (sno_rhoai_admin_password is not number)
+             and (sno_rhoai_admin_password is not mapping)
+             and (sno_rhoai_admin_password | type_debug != 'list')
              and ((sno_rhoai_admin_password | string | trim | length) > 0)
              and ((sno_rhoai_admin_password | string) != 'rhoai-admin') }}
       no_log: true
