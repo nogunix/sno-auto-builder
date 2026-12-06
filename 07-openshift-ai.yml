@@ -25,14 +25,21 @@
   environment:
     KUBECONFIG: "{{ sno_manifests_dir }}/auth/kubeconfig"
   tasks:
+    - name: Validate that the RHOAI admin password is set and changed from the default
+      ansible.builtin.set_fact:
+        _sno_rhoai_password_ok: >-
+          {{ (sno_rhoai_admin_password is string)
+             and (sno_rhoai_admin_password | trim | length > 0)
+             and (sno_rhoai_admin_password != 'rhoai-admin') }}
+      no_log: true
+
     - name: Assert the configuration can take OpenShift AI
       ansible.builtin.assert:
         that:
           - sno_rhoai_enabled | bool
           - not (sno_disconnected | bool)
           - sno_rhoai_components | length > 0
-          - sno_rhoai_admin_password | string | length > 0
-          - sno_rhoai_admin_password != 'rhoai-admin'
+          - _sno_rhoai_password_ok | bool
         fail_msg: >-
           07-openshift-ai.yml needs sno_rhoai_enabled=true, a connected install
           (sno_disconnected=false), at least one entry in sno_rhoai_components,

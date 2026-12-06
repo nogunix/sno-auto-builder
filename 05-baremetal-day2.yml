@@ -279,6 +279,13 @@
         enabled: true
         state: started
 
+    - name: Remove any earlier unrestricted iSCSI firewall rule
+      ansible.posix.firewalld:
+        port: 3260/tcp
+        permanent: true
+        state: disabled
+        immediate: true
+
     - name: Open iSCSI on the bastion firewall (storage network only)
       ansible.posix.firewalld:
         rich_rule: >-

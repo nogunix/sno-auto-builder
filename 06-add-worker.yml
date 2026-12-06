@@ -162,18 +162,15 @@
           | xargs --no-run-if-empty {{ sno_tf_dir }}/oc adm certificate approve >/dev/null;
           READY=$({{ sno_tf_dir }}/oc get node {{ sno_worker_name }}.{{ sno_cluster_name }}.{{ sno_base_domain }}
           -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true);
-          SERVING=$({{ sno_tf_dir }}/oc get csr -o go-template="$SERVING_TPL" 2>/dev/null || true);
+          SERVING=$({{ sno_tf_dir }}/oc get --raw "/api/v1/nodes/{{ sno_worker_name }}.{{ sno_cluster_name }}.{{ sno_base_domain }}/proxy/healthz"
+          2>/dev/null || true);
           printf '%s:%s\n' "$READY" "$SERVING"
         executable: /bin/bash
       environment:
         # Pending = no .status at all (guide §5.10's go-template).
         TPL: '{% raw %}{{range .items}}{{if not .status}}{{.metadata.name}}{{"\n"}}{{end}}{{end}}{% endraw %}'
-        SERVING_TPL: >-
-          {% raw %}{{range .items}}{{if and (eq .spec.signerName "kubernetes.io/kubelet-serving")
-          (eq .spec.username "system:node:{% endraw %}{{ sno_worker_name }}.{{ sno_cluster_name }}.{{ sno_base_domain }}{% raw %}")
-          .status.certificate}}ok{{end}}{{end}}{% endraw %}
       register: _sno_worker_ready
-      until: _sno_worker_ready.stdout is search('^True:ok')
+      until: _sno_worker_ready.stdout == 'True:ok'
       retries: 120
       delay: 30
       changed_when: true
