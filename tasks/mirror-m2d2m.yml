@@ -106,20 +106,56 @@
       delegate_to: bastion_server
       become: true
 
+    - name: Remove stale carry archives on the bastion before a full transfer
+      ansible.builtin.shell:
+        cmd: rm -f {{ sno_omr_root }}/carry/mirror_*.tar
+      when: not sno_mirror_m2d_incremental | bool
+      delegate_to: bastion_server
+      become: true
+      changed_when: true
+
+    - name: Read the bastion's SSH host public keys
+      ansible.builtin.shell:
+        cmd: awk -v h='{{ sno_bastion_ip }}' 'NF >= 2 {print h, $1, $2}' /etc/ssh/ssh_host_*_key.pub
+      delegate_to: bastion_server
+      become: true
+      register: _sno_bastion_hostkeys
+      changed_when: false
+
+    - name: Pin the bastion's SSH host keys in a managed known_hosts file
+      ansible.builtin.copy:
+        content: "{{ _sno_bastion_hostkeys.stdout }}\n"
+        dest: "{{ sno_mirror_dir }}/bastion_known_hosts"
+        mode: '0600'
+
     # The "media handoff". rsync over the bastion's management address; only the
     # files the guide lists are carried (not the host's working-dir or cache).
-    - name: Carry the archive to the bastion
-      ansible.builtin.shell:
-        cmd: >-
-          sshpass -e rsync -a --partial
-          -e "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
-          mirror_*.tar imageset-config.yaml oc-mirror CARRY-LIST.sha256
-          {{ sno_bastion_user }}@{{ sno_bastion_ip }}:{{ sno_omr_root }}/carry/
-        chdir: "{{ sno_mirror_dir }}/archive"
-      environment:
-        SSHPASS: "{{ sno_bastion_password }}"
-      changed_when: true
-      no_log: false
+    # Pass the password via a short-lived mode-0600 file rather than SSHPASS so
+    # verbose Ansible EXEC output cannot leak it, and verify the bastion host key.
+    - name: Carry the archive to the bastion with a temporary password file
+      block:
+        - name: Write temporary sshpass file for bastion rsync
+          ansible.builtin.copy:
+            content: "{{ sno_bastion_password }}\n"
+            dest: "{{ sno_mirror_dir }}/.bastion_sshpass"
+            mode: '0600'
+          no_log: true
+
+        - name: Carry the archive to the bastion
+          ansible.builtin.shell:
+            cmd: >-
+              sshpass -f {{ sno_mirror_dir }}/.bastion_sshpass rsync -a --partial
+              -e "ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile={{ sno_mirror_dir }}/bastion_known_hosts -o LogLevel=ERROR"
+              mirror_*.tar imageset-config.yaml oc-mirror CARRY-LIST.sha256
+              {{ sno_bastion_user }}@{{ sno_bastion_ip }}:{{ sno_omr_root }}/carry/
+            chdir: "{{ sno_mirror_dir }}/archive"
+          changed_when: true
+          no_log: true
+      always:
+        - name: Remove temporary sshpass file
+          ansible.builtin.file:
+            path: "{{ sno_mirror_dir }}/.bastion_sshpass"
+            state: absent
 
     - name: Verify the checksums on the bastion
       ansible.builtin.command:

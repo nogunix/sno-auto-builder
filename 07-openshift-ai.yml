@@ -31,9 +31,13 @@
           - sno_rhoai_enabled | bool
           - not (sno_disconnected | bool)
           - sno_rhoai_components | length > 0
+          - sno_rhoai_admin_password | string | length > 0
+          - sno_rhoai_admin_password != 'rhoai-admin'
         fail_msg: >-
           07-openshift-ai.yml needs sno_rhoai_enabled=true, a connected install
-          (sno_disconnected=false) and at least one entry in sno_rhoai_components.
+          (sno_disconnected=false), at least one entry in sno_rhoai_components,
+          and sno_rhoai_admin_password changed from the published default
+          (override it via ansible-vault or -e).
 
     - name: Read the cluster version
       ansible.builtin.command:

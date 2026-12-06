@@ -34,6 +34,28 @@
         ansible_ssh_common_args: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
       no_log: true
 
+    # The oc that builds the node ISO and approves CSRs should match the cluster version.
+    - name: Check whether the matching oc client is already extracted
+      ansible.builtin.stat:
+        path: "{{ sno_tf_dir }}/oc"
+      register: _sno_oc_bin
+
+    - name: Download the matching oc client
+      ansible.builtin.get_url:
+        url: "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/{{ sno_cluster_version }}/openshift-client-linux.tar.gz"
+        dest: "{{ sno_tf_dir }}/openshift-client-linux.tar.gz"
+        mode: '0644'
+      when: not _sno_oc_bin.stat.exists
+
+    - name: Extract oc
+      ansible.builtin.unarchive:
+        src: "{{ sno_tf_dir }}/openshift-client-linux.tar.gz"
+        dest: "{{ sno_tf_dir }}"
+        include:
+          - oc
+        creates: "{{ sno_tf_dir }}/oc"
+      when: not _sno_oc_bin.stat.exists
+
 # §5.3.2: A and PTR for the new node. dnsmasq answers both from /etc/hosts.
 - name: SNO add worker - DNS on the bastion
   hosts: bastion_server
@@ -46,6 +68,7 @@
     - name: Add the worker to the bastion's /etc/hosts
       ansible.builtin.lineinfile:
         path: /etc/hosts
+        regexp: '\s{{ (sno_worker_name ~ "." ~ sno_cluster_name ~ "." ~ sno_base_domain) | regex_escape }}(\s|$)'
         line: "{{ sno_worker_ip }} {{ sno_worker_name }}.{{ sno_cluster_name }}.{{ sno_base_domain }} {{ sno_worker_name }}"
       notify: Restart dnsmasq
 
@@ -70,26 +93,15 @@
         state: directory
         mode: '0755'
 
-    # The oc that builds the node ISO should match the cluster version.
-    - name: Download the matching oc client
-      ansible.builtin.get_url:
-        url: "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/{{ sno_cluster_version }}/openshift-client-linux.tar.gz"
-        dest: "{{ sno_tf_dir }}/openshift-client-linux.tar.gz"
-        mode: '0644'
-
-    - name: Extract oc
-      ansible.builtin.unarchive:
-        src: "{{ sno_tf_dir }}/openshift-client-linux.tar.gz"
-        dest: "{{ sno_tf_dir }}"
-        include:
-          - oc
-        creates: "{{ sno_tf_dir }}/oc"
-
     - name: Render nodes-config.yaml
       ansible.builtin.template:
         src: templates/nodes-config.yaml.j2
         dest: "{{ sno_worker_dir }}/nodes-config.yaml"
         mode: '0644'
+      notify: Remove stale node ISO
+
+    - name: Flush handlers before creating the node ISO
+      ansible.builtin.meta: flush_handlers
 
     - name: Create the node ISO (oc adm node-image create)
       ansible.builtin.command:
@@ -100,7 +112,12 @@
           --report
         creates: "{{ sno_worker_dir }}/node.x86_64.iso"
       register: _sno_node_image
-      changed_when: true
+
+  handlers:
+    - name: Remove stale node ISO
+      ansible.builtin.file:
+        path: "{{ sno_worker_dir }}/node.x86_64.iso"
+        state: absent
 
 - name: SNO add worker - VM
   hosts: localhost
@@ -137,20 +154,26 @@
   environment:
     KUBECONFIG: "{{ sno_manifests_dir }}/auth/kubeconfig"
   tasks:
-    - name: Approve pending CSRs until the worker is Ready
+    - name: Approve pending CSRs until the worker is Ready with a serving cert
       ansible.builtin.shell:
         cmd: >-
           set -o pipefail;
-          oc get csr -o go-template="$TPL"
-          | xargs --no-run-if-empty oc adm certificate approve >/dev/null;
-          oc get node {{ sno_worker_name }}.{{ sno_cluster_name }}.{{ sno_base_domain }}
-          -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
+          {{ sno_tf_dir }}/oc get csr -o go-template="$TPL"
+          | xargs --no-run-if-empty {{ sno_tf_dir }}/oc adm certificate approve >/dev/null;
+          READY=$({{ sno_tf_dir }}/oc get node {{ sno_worker_name }}.{{ sno_cluster_name }}.{{ sno_base_domain }}
+          -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true);
+          SERVING=$({{ sno_tf_dir }}/oc get csr -o go-template="$SERVING_TPL" 2>/dev/null || true);
+          printf '%s:%s\n' "$READY" "$SERVING"
         executable: /bin/bash
       environment:
         # Pending = no .status at all (guide §5.10's go-template).
         TPL: '{% raw %}{{range .items}}{{if not .status}}{{.metadata.name}}{{"\n"}}{{end}}{{end}}{% endraw %}'
+        SERVING_TPL: >-
+          {% raw %}{{range .items}}{{if and (eq .spec.signerName "kubernetes.io/kubelet-serving")
+          (eq .spec.username "system:node:{% endraw %}{{ sno_worker_name }}.{{ sno_cluster_name }}.{{ sno_base_domain }}{% raw %}")
+          .status.certificate}}ok{{end}}{{end}}{% endraw %}
       register: _sno_worker_ready
-      until: _sno_worker_ready.stdout == 'True'
+      until: _sno_worker_ready.stdout is search('^True:ok')
       retries: 120
       delay: 30
       changed_when: true

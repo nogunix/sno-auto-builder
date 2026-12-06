@@ -106,6 +106,7 @@
     dest: "{{ sno_omr_root }}/mirror-registry/{{ item.src }}"
     mode: "{{ item.mode }}"
   become: true
+  register: _sno_omr_cert_copy
   loop:
     - {src: registry.crt, mode: '0644'}
     - {src: registry.key, mode: '0600'}
@@ -113,9 +114,9 @@
   loop_control:
     label: "{{ item.src }}"
 
-- name: Check whether OMR is already installed
+- name: Check whether OMR installation completed previously
   ansible.builtin.stat:
-    path: "{{ sno_omr_root }}/quay-install/quay-config/config.yaml"
+    path: "{{ sno_omr_root }}/quay-install/.sno-omr-installed"
   register: _sno_omr_installed
   become: true
 
@@ -157,6 +158,34 @@
   become: true
   when: not _sno_omr_installed.stat.exists
   register: _sno_omr_install
+  changed_when: true
+  no_log: true
+
+- name: Rotate the registry certificate on an already-installed OMR
+  ansible.builtin.command:
+    chdir: "{{ sno_omr_root }}/mirror-registry"
+    argv: "{{ _sno_omr_upgrade_argv + (['--targetHostname', sno_omr_target_hostname] if sno_omr_target_hostname | length > 0 else []) }}"
+  vars:
+    _sno_omr_upgrade_argv:
+      - ./mirror-registry
+      - upgrade
+      - --quayHostname
+      - "{{ sno_mirror_registry }}"
+      - --quayRoot
+      - "{{ sno_omr_root }}/quay-install"
+      - --sslCert
+      - registry.crt
+      - --sslKey
+      - registry.key
+      - --targetUsername
+      - root
+  environment:
+    HOME: /root
+    USER: root
+  become: true
+  when:
+    - _sno_omr_installed.stat.exists
+    - _sno_omr_cert_copy.changed
   changed_when: true
 
 # §9.9: the installer can exit 0 on a bad option. Judge by the artefacts.
@@ -223,6 +252,14 @@
   become: true
   changed_when: false
   no_log: true
+
+- name: Mark OMR installation complete after readiness and login succeed
+  ansible.builtin.file:
+    path: "{{ sno_omr_root }}/quay-install/.sno-omr-installed"
+    state: touch
+    mode: '0644'
+  become: true
+  when: not _sno_omr_installed.stat.exists
 
 # §3.5
 - name: Record the OMR state

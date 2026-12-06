@@ -23,8 +23,8 @@ metadata:
     openshift.io/display-name: "seaweedfs-{{ sno_rhoai_s3_bucket }}"
 type: Opaque
 stringData:
-  AWS_ACCESS_KEY_ID: "{{ sno_rhoai_s3_access_key }}"
-  AWS_SECRET_ACCESS_KEY: "{{ sno_rhoai_s3_secret_key }}"
+  AWS_ACCESS_KEY_ID: {{ sno_rhoai_s3_access_key | to_json }}
+  AWS_SECRET_ACCESS_KEY: {{ sno_rhoai_s3_secret_key | to_json }}
   AWS_S3_ENDPOINT: "http://seaweedfs.{{ sno_rhoai_s3_namespace }}.svc:8333"
-  AWS_S3_BUCKET: "{{ sno_rhoai_s3_bucket }}"
+  AWS_S3_BUCKET: {{ sno_rhoai_s3_bucket | to_json }}
   AWS_DEFAULT_REGION: "us-east-1"

@@ -16,7 +16,7 @@ type: Opaque
 stringData:
   s3.json: |
     {"identities": [{"name": "admin",
-      "credentials": [{"accessKey": "{{ sno_rhoai_s3_access_key }}", "secretKey": "{{ sno_rhoai_s3_secret_key }}"}],
+      "credentials": [{"accessKey": {{ sno_rhoai_s3_access_key | to_json }}, "secretKey": {{ sno_rhoai_s3_secret_key | to_json }}}],
       "actions": ["Admin", "Read", "Write", "List", "Tagging"]}]}
 ---
 apiVersion: v1
@@ -48,6 +48,8 @@ spec:
     metadata:
       labels:
         app: seaweedfs
+      annotations:
+        sno-auto-builder/s3-config-sha256: {{ (sno_rhoai_s3_access_key ~ ':' ~ sno_rhoai_s3_secret_key) | hash('sha256') | to_json }}
     spec:
       containers:
         - name: seaweedfs
@@ -123,3 +125,32 @@ spec:
   tls:
     termination: edge
     insecureEdgeTerminationPolicy: Redirect
+---
+# Restrict unauthenticated filer/master/gRPC ports to pods in this namespace
+# (the bucket-creation Job); keep S3 (8333, authenticated by s3.json) reachable.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: seaweedfs-restrict-internal-ports
+  namespace: {{ sno_rhoai_s3_namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app: seaweedfs
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8333
+    - from:
+        - podSelector: {}
+      ports:
+        - protocol: TCP
+          port: 8888
+        - protocol: TCP
+          port: 9333
+        - protocol: TCP
+          port: 18888
+        - protocol: TCP
+          port: 19333

@@ -274,7 +274,8 @@
       ansible.builtin.template:
         src: "templates/{{ item }}.j2"
         dest: "/tmp/sno-rendered/{{ item }}"
-        mode: "0644"
+        mode: "0600"
+      no_log: true
       loop:
         - lvms-operator.yaml
         - lvmcluster.yaml

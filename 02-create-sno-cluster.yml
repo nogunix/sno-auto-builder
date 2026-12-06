@@ -34,6 +34,17 @@
         dest: "{{ sno_tf_dir }}/{{ sno_prefix }}_cluster_master0.tf"
         mode: '0644'
 
+    - name: Assert rootDeviceHints carries a wwn for the baremetal boot-order XSLT
+      ansible.builtin.assert:
+        that:
+          - sno_master_root_device_hints is mapping
+          - sno_master_root_device_hints.wwn is defined
+          - sno_master_root_device_hints.wwn | string | length > 0
+        fail_msg: >-
+          sno_master_layout=baremetal requires sno_master_root_device_hints.wwn
+          so master-bootorder.xsl.j2 can match the libvirt disk by WWN.
+      when: sno_master_layout == 'baremetal'
+
     - name: Generate the master boot-order XSLT (bare-metal-like layout)
       ansible.builtin.template:
         src: templates/master-bootorder.xsl.j2

@@ -41,6 +41,27 @@
         ansible_ssh_common_args: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
       no_log: true
 
+    - name: Check whether the matching oc client is already extracted
+      ansible.builtin.stat:
+        path: "{{ sno_tf_dir }}/oc"
+      register: _sno_oc_bin
+
+    - name: Download the matching oc client
+      ansible.builtin.get_url:
+        url: "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/{{ sno_cluster_version }}/openshift-client-linux.tar.gz"
+        dest: "{{ sno_tf_dir }}/openshift-client-linux.tar.gz"
+        mode: '0644'
+      when: not _sno_oc_bin.stat.exists
+
+    - name: Extract oc
+      ansible.builtin.unarchive:
+        src: "{{ sno_tf_dir }}/openshift-client-linux.tar.gz"
+        dest: "{{ sno_tf_dir }}"
+        include:
+          - oc
+        creates: "{{ sno_tf_dir }}/oc"
+      when: not _sno_oc_bin.stat.exists
+
 - name: SNO day 2 - mirrored catalog and cluster-wide CA (guide §6)
   hosts: localhost
   gather_facts: false
@@ -68,7 +89,7 @@
     - name: Apply IDMS, ITMS and CatalogSources by name
       ansible.builtin.command:
         cmd: >-
-          oc apply -f {{ _res }}/idms-oc-mirror.yaml
+          {{ sno_tf_dir }}/oc apply -f {{ _res }}/idms-oc-mirror.yaml
           {{ ('-f ' ~ _res ~ '/itms-oc-mirror.yaml') if _sno_itms.stat.exists else '' }}
           {% for _f in _sno_cs_files.files %}-f {{ _f.path }} {% endfor %}
       register: _sno_apply
@@ -79,9 +100,9 @@
       ansible.builtin.shell:
         cmd: >-
           set -o pipefail;
-          oc create configmap registry-cas -n openshift-config
+          {{ sno_tf_dir }}/oc create configmap registry-cas -n openshift-config
           --from-file={{ sno_mirror_registry_host }}..{{ sno_mirror_registry_port }}={{ sno_mirror_dir }}/ca.crt
-          --dry-run=client -o yaml | oc apply -f -
+          --dry-run=client -o yaml | {{ sno_tf_dir }}/oc apply -f -
       args:
         executable: /bin/bash
       changed_when: true
@@ -89,7 +110,7 @@
     - name: Point image.config at registry-cas
       ansible.builtin.command:
         cmd: >-
-          oc patch image.config.openshift.io/cluster --type=merge
+          {{ sno_tf_dir }}/oc patch image.config.openshift.io/cluster --type=merge
           --patch '{"spec":{"additionalTrustedCA":{"name":"registry-cas"}}}'
       changed_when: true
 
@@ -98,8 +119,10 @@
       ansible.builtin.shell:
         cmd: >-
           set -o pipefail;
-          oc get imagedigestmirrorset -o jsonpath='{range .items[*].spec.imageDigestMirrors[*]}{.source}{"\n"}{end}' | sort -u > /tmp/idms-sources;
-          oc get imagetagmirrorset -o jsonpath='{range .items[*].spec.imageTagMirrors[*]}{.source}{"\n"}{end}' | sort -u > /tmp/itms-sources;
+          {{ sno_tf_dir }}/oc get imagedigestmirrorset
+          -o jsonpath='{range .items[*].spec.imageDigestMirrors[*]}{.source}{"\n"}{end}' | sort -u > /tmp/idms-sources;
+          {{ sno_tf_dir }}/oc get imagetagmirrorset
+          -o jsonpath='{range .items[*].spec.imageTagMirrors[*]}{.source}{"\n"}{end}' | sort -u > /tmp/itms-sources;
           echo "ITMS-only:"; comm -13 /tmp/idms-sources /tmp/itms-sources
       args:
         executable: /bin/bash
@@ -113,7 +136,7 @@
     - name: Wait for the mirrored CatalogSources to be READY
       ansible.builtin.command:
         cmd: >-
-          oc get catalogsource -n openshift-marketplace
+          {{ sno_tf_dir }}/oc get catalogsource -n openshift-marketplace
           -o jsonpath='{range .items[*]}{.metadata.name}={.status.connectionState.lastObservedState}{"\n"}{end}'
       register: _sno_cs_state
       until: _sno_cs_state.stdout_lines | length > 0 and (_sno_cs_state.stdout_lines | reject('search', '=READY$') | list | length == 0)
@@ -134,7 +157,7 @@
       ansible.builtin.shell:
         cmd: >-
           set -o pipefail;
-          oc get catalogsource -n openshift-marketplace -o name | grep redhat-operator-index | head -1 | cut -d/ -f2
+          {{ sno_tf_dir }}/oc get catalogsource -n openshift-marketplace -o name | grep redhat-operator-index | head -1 | cut -d/ -f2
       args:
         executable: /bin/bash
       register: _sno_cs_name
@@ -144,7 +167,7 @@
     - name: Subscribe to kubernetes-nmstate-operator
       ansible.builtin.shell:
         cmd: |
-          oc apply -f - <<EOF
+          {{ sno_tf_dir }}/oc apply -f - <<EOF
           apiVersion: v1
           kind: Namespace
           metadata:
@@ -175,7 +198,7 @@
 
     - name: Wait for the NMState CSV to succeed
       ansible.builtin.shell:
-        cmd: oc get csv -n openshift-nmstate -o jsonpath='{range .items[*]}{.metadata.name} {.status.phase}{"\n"}{end}'
+        cmd: "{{ sno_tf_dir }}/oc get csv -n openshift-nmstate -o jsonpath='{range .items[*]}{.metadata.name} {.status.phase}{\"\\n\"}{end}'"
       register: _sno_nmstate_csv
       until: "'Succeeded' in _sno_nmstate_csv.stdout"
       retries: 60
@@ -185,7 +208,7 @@
     - name: Create the NMState instance
       ansible.builtin.shell:
         cmd: |
-          oc apply -f - <<EOF
+          {{ sno_tf_dir }}/oc apply -f - <<EOF
           apiVersion: nmstate.io/v1
           kind: NMState
           metadata:
@@ -195,7 +218,7 @@
 
     - name: Wait for the nmstate-handler DaemonSet
       ansible.builtin.command:
-        cmd: oc rollout status ds/nmstate-handler -n openshift-nmstate --timeout=60s
+        cmd: "{{ sno_tf_dir }}/oc rollout status ds/nmstate-handler -n openshift-nmstate --timeout=60s"
       register: _sno_handler
       until: _sno_handler.rc == 0
       retries: 20
@@ -256,34 +279,35 @@
         enabled: true
         state: started
 
-    - name: Open iSCSI on the bastion firewall
+    - name: Open iSCSI on the bastion firewall (storage network only)
       ansible.posix.firewalld:
-        port: 3260/tcp
+        rich_rule: >-
+          rule family="ipv4" source address="{{ sno_storage_network }}"
+          port port="3260" protocol="tcp" accept
         permanent: true
         state: enabled
         immediate: true
 
-    - name: Check whether the target already exists
-      ansible.builtin.command:
-        cmd: targetcli ls /iscsi
-      register: _sno_tcli
-      changed_when: false
-
     # Demo-mode ACLs (generate_node_acls) keep the node IQN out of the lab
-    # setup; the portal is bound to the target subnet address only, so the
-    # segment boundary is what is being tested, not CHAP.
-    - name: Create the iSCSI target
+    # setup; firewalld restricts port 3260 to sno_storage_network and the
+    # portal binds to sno_storage_target_ip, so the segment boundary is what is
+    # being tested, not CHAP. Each resource is reconciled individually so a
+    # partial run recovers cleanly on re-run.
+    - name: Reconcile the iSCSI target
       ansible.builtin.shell:
         cmd: |
           set -e
-          targetcli /backstores/fileio create lun0 /var/lib/sno-iscsi-lun0.img {{ sno_iscsi_lun_size }}
-          targetcli /iscsi create {{ sno_iscsi_iqn }}
-          targetcli /iscsi/{{ sno_iscsi_iqn }}/tpg1/portals delete 0.0.0.0 3260 || true
-          targetcli /iscsi/{{ sno_iscsi_iqn }}/tpg1/portals create {{ sno_storage_target_ip }} 3260
-          targetcli /iscsi/{{ sno_iscsi_iqn }}/tpg1/luns create /backstores/fileio/lun0
+          targetcli /backstores/fileio/lun0 status >/dev/null 2>&1 || \
+            targetcli /backstores/fileio create lun0 /var/lib/sno-iscsi-lun0.img {{ sno_iscsi_lun_size }}
+          targetcli /iscsi/{{ sno_iscsi_iqn }} status >/dev/null 2>&1 || \
+            targetcli /iscsi create {{ sno_iscsi_iqn }}
+          targetcli /iscsi/{{ sno_iscsi_iqn }}/tpg1/portals delete 0.0.0.0 3260 2>/dev/null || true
+          targetcli /iscsi/{{ sno_iscsi_iqn }}/tpg1/portals/{{ sno_storage_target_ip }}:3260 status >/dev/null 2>&1 || \
+            targetcli /iscsi/{{ sno_iscsi_iqn }}/tpg1/portals create {{ sno_storage_target_ip }} 3260
+          targetcli /iscsi/{{ sno_iscsi_iqn }}/tpg1/luns/lun0 status >/dev/null 2>&1 || \
+            targetcli /iscsi/{{ sno_iscsi_iqn }}/tpg1/luns create /backstores/fileio/lun0
           targetcli /iscsi/{{ sno_iscsi_iqn }}/tpg1 set attribute generate_node_acls=1 demo_mode_write_protect=0 authentication=0 cache_dynamic_acls=1
           targetcli saveconfig
-      when: sno_iscsi_iqn not in _sno_tcli.stdout
       changed_when: true
 
 - name: SNO day 2 - storage NIC, static route and management VLAN (NMState)
@@ -309,12 +333,12 @@
 
     - name: Apply the master NodeNetworkConfigurationPolicy
       ansible.builtin.command:
-        cmd: oc apply -f {{ sno_tf_dir }}/nncp-master0.yaml
+        cmd: "{{ sno_tf_dir }}/oc apply -f {{ sno_tf_dir }}/nncp-master0.yaml"
       changed_when: true
 
     - name: Wait for the policy to be Available
       ansible.builtin.command:
-        cmd: oc wait nncp/master0-storage-mgmt --for=condition=Available --timeout=240s
+        cmd: "{{ sno_tf_dir }}/oc wait nncp/master0-storage-mgmt --for=condition=Available --timeout=240s"
       changed_when: false
 
 - name: SNO day 2 - iSCSI login from the node
@@ -329,7 +353,7 @@
     - name: Discover, log in, list, log out (oc debug)
       ansible.builtin.command:
         cmd: >-
-          oc debug node/master0.{{ sno_cluster_name }}.{{ sno_base_domain }} -- chroot /host bash -c '
+          {{ sno_tf_dir }}/oc debug node/master0.{{ sno_cluster_name }}.{{ sno_base_domain }} -- chroot /host bash -c '
           ip route get {{ sno_storage_target_ip }};
           iscsiadm -m discovery -t sendtargets -p {{ sno_storage_target_ip }}:3260 &&
           iscsiadm -m node -T {{ sno_iscsi_iqn }} -p {{ sno_storage_target_ip }}:3260 --login &&
