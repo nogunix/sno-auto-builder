@@ -247,3 +247,79 @@
         fail_msg: "The agent config lost its NTP sources: {{ _ac }}"
       vars:
         _ac: "{{ _rendered_yaml.results[3].content | b64decode | from_yaml }}"
+
+    # --- OpenShift AI (07-openshift-ai.yml) ---
+    # Under a non-.tf name for the same reason as infra-disconnected: next to
+    # the default master render it would redeclare the domain.
+    - name: Render master.tf with the LVMS data disk
+      ansible.builtin.template:
+        src: templates/master.tf.j2
+        dest: /tmp/sno-rendered/master-lvms.tf.txt
+        mode: "0644"
+      vars:
+        sno_master_lvms_disk_size: 100
+
+    - name: Assert the LVMS disk is attached by WWN only when sized
+      ansible.builtin.assert:
+        that:
+          - _with is search('_master0_lvms\.id')
+          - _with is search('wwn\s+=\s+"' ~ sno_master_lvms_disk_wwn ~ '"')
+          - _without is not search('_master0_lvms')
+        fail_msg: "master.tf.j2 does not follow sno_master_lvms_disk_size"
+      vars:
+        _with: "{{ lookup('ansible.builtin.file', '/tmp/sno-rendered/master-lvms.tf.txt') }}"
+        _without: "{{ lookup('ansible.builtin.file', '/tmp/sno-rendered/' ~ sno_prefix ~ '_master0.tf') }}"
+
+    - name: Render the OpenShift AI manifests
+      ansible.builtin.template:
+        src: "templates/{{ item }}.j2"
+        dest: "/tmp/sno-rendered/{{ item }}"
+        mode: "0644"
+      loop:
+        - lvms-operator.yaml
+        - lvmcluster.yaml
+        - rhoai-operator.yaml
+        - rhoai-dsc.yaml
+        - rhoai-s3.yaml
+        - rhoai-s3-bucket-job.yaml
+        - rhoai-demo-project.yaml
+      vars:
+        _sno_ocp_xy: "4.20"
+
+    - name: Assert the OpenShift AI manifests parse and carry the settings
+      vars:
+        _docs: "{{ lookup('ansible.builtin.file', '/tmp/sno-rendered/' ~ item) | ansible.builtin.from_yaml_all | list }}"
+      ansible.builtin.assert:
+        that:
+          - _docs | length > 0
+          - _docs | selectattr('kind', 'undefined') | list | length == 0
+        fail_msg: "{{ item }} did not render to Kubernetes objects"
+      loop:
+        - lvms-operator.yaml
+        - lvmcluster.yaml
+        - rhoai-operator.yaml
+        - rhoai-dsc.yaml
+        - rhoai-s3.yaml
+        - rhoai-s3-bucket-job.yaml
+        - rhoai-demo-project.yaml
+
+    - name: Assert the DataScienceCluster manages exactly sno_rhoai_components
+      vars:
+        _dsc: "{{ lookup('ansible.builtin.file', '/tmp/sno-rendered/rhoai-dsc.yaml') | from_yaml }}"
+        _managed: "{{ _dsc.spec.components | dict2items | selectattr('value.managementState', 'equalto', 'Managed') | map(attribute='key') | list }}"
+      ansible.builtin.assert:
+        that:
+          - _dsc.apiVersion == 'datasciencecluster.opendatahub.io/v2'
+          - _managed | sort == sno_rhoai_components | sort
+        fail_msg: "Managed components {{ _managed }} != {{ sno_rhoai_components }}"
+
+    - name: Assert LVMS follows the cluster minor and the WWN device path
+      vars:
+        _sub: "{{ (lookup('ansible.builtin.file', '/tmp/sno-rendered/lvms-operator.yaml') | from_yaml_all | list)[2] }}"
+        _lvm: "{{ lookup('ansible.builtin.file', '/tmp/sno-rendered/lvmcluster.yaml') | from_yaml }}"
+      ansible.builtin.assert:
+        that:
+          - _sub.spec.channel == 'stable-4.20'
+          - _lvm.spec.storage.deviceClasses[0].default
+          - _lvm.spec.storage.deviceClasses[0].deviceSelector.paths == ['/dev/disk/by-id/wwn-' ~ sno_master_lvms_disk_wwn]
+        fail_msg: "LVMS manifests are wrong: {{ _sub.spec }} / {{ _lvm.spec }}"

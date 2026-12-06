@@ -1,0 +1,125 @@
+# In-cluster S3 for OpenShift AI (07-openshift-ai.yml, tag s3): SeaweedFS in
+# all-in-one "server" mode (master + volume + filer + S3 gateway) on an LVMS
+# volume. No fixed UID: the restricted-v2 SCC assigns one and sets fsGroup,
+# which is what makes /data writable.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ sno_rhoai_s3_namespace }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: seaweedfs-s3-config
+  namespace: {{ sno_rhoai_s3_namespace }}
+type: Opaque
+stringData:
+  s3.json: |
+    {"identities": [{"name": "admin",
+      "credentials": [{"accessKey": "{{ sno_rhoai_s3_access_key }}", "secretKey": "{{ sno_rhoai_s3_secret_key }}"}],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]}]}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: seaweedfs-data
+  namespace: {{ sno_rhoai_s3_namespace }}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: {{ sno_rhoai_s3_storage }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: seaweedfs
+  namespace: {{ sno_rhoai_s3_namespace }}
+  labels:
+    app: seaweedfs
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: seaweedfs
+  template:
+    metadata:
+      labels:
+        app: seaweedfs
+    spec:
+      containers:
+        - name: seaweedfs
+          image: {{ sno_rhoai_s3_image }}
+          args:
+            - server
+            - -dir=/data
+            - -ip.bind=0.0.0.0
+            - -s3
+            - -s3.port=8333
+            - -s3.config=/etc/seaweedfs/s3.json
+            # Small volumes: the default 30 GB limit lets a handful of
+            # pre-created volumes claim far more than the PVC holds.
+            - -master.volumeSizeLimitMB=1024
+            - -volume.max=0
+          workingDir: /data
+          ports:
+            - {name: s3, containerPort: 8333}
+            - {name: master, containerPort: 9333}
+            - {name: filer, containerPort: 8888}
+          readinessProbe:
+            tcpSocket:
+              port: 8333
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 1Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: s3-config, mountPath: /etc/seaweedfs, readOnly: true}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: seaweedfs-data
+        - name: s3-config
+          secret:
+            secretName: seaweedfs-s3-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: seaweedfs
+  namespace: {{ sno_rhoai_s3_namespace }}
+spec:
+  selector:
+    app: seaweedfs
+  ports:
+    - {name: s3, port: 8333, targetPort: 8333}
+    - {name: master, port: 9333, targetPort: 9333}
+    - {name: filer, port: 8888, targetPort: 8888}
+---
+# S3 API from outside the cluster (e.g. uploading a model from the host).
+# Inside the cluster use http://seaweedfs.{{ sno_rhoai_s3_namespace }}.svc:8333.
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: s3
+  namespace: {{ sno_rhoai_s3_namespace }}
+spec:
+  to:
+    kind: Service
+    name: seaweedfs
+  port:
+    targetPort: s3
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect

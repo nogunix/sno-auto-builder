@@ -1,0 +1,41 @@
+# DataScienceCluster, v2 schema (RHOAI 3.x). Every component the schema knows
+# is listed so that "not in sno_rhoai_components" means Removed rather than
+# "whatever the Operator defaults to".
+{% set _on = sno_rhoai_components %}
+{% macro state(name) %}{{ 'Managed' if name in _on else 'Removed' }}{% endmacro %}
+apiVersion: datasciencecluster.opendatahub.io/v2
+kind: DataScienceCluster
+metadata:
+  name: default-dsc
+spec:
+  components:
+    aipipelines:
+      argoWorkflowsControllers:
+        managementState: {{ state('aipipelines') }}
+      managementState: {{ state('aipipelines') }}
+    dashboard:
+      managementState: {{ state('dashboard') }}
+    feastoperator:
+      managementState: {{ state('feastoperator') }}
+    kserve:
+      managementState: {{ state('kserve') }}
+    kueue:
+      defaultClusterQueueName: default
+      defaultLocalQueueName: default
+      managementState: {{ state('kueue') }}
+    llamastackoperator:
+      managementState: {{ state('llamastackoperator') }}
+    mlflowoperator:
+      managementState: {{ state('mlflowoperator') }}
+    modelregistry:
+      managementState: {{ state('modelregistry') }}
+      registriesNamespace: rhoai-model-registries
+    ray:
+      managementState: {{ state('ray') }}
+    trainingoperator:
+      managementState: {{ state('trainingoperator') }}
+    trustyai:
+      managementState: {{ state('trustyai') }}
+    workbenches:
+      managementState: {{ state('workbenches') }}
+      workbenchNamespace: {{ sno_rhoai_workbench_namespace }}

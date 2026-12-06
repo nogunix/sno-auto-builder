@@ -323,6 +323,94 @@ sno_mirror_parallel_layers: 1
 # building the agent ISO. Leave empty to let the installer resolve it.
 sno_release_image_override: ""
 
+# ==============================================================================
+# Red Hat OpenShift AI — 07-openshift-ai.yml (connected installs only)
+# ==============================================================================
+# false — nothing below is used; the cluster is built exactly as before.
+# true  — 01-infra-bastion.yml asserts, before anything is created, that the
+#         cluster version is one RHOAI supports and that the master has a data
+#         disk for LVMS; 07-openshift-ai.yml then adds the htpasswd IdP, LVMS
+#         (default StorageClass), an in-cluster S3 (SeaweedFS), the RHOAI
+#         Operator and a DataScienceCluster.
+#
+# Sizing. RHOAI 3.4 documents 32 CPUs / 128 GiB for a single-node cluster.
+# A lab host such as a 16-thread / 64 GB mini PC cannot meet that, and 07
+# does not pretend otherwise: it checks the node against the lab floor below
+# instead, and enables only the components in sno_rhoai_components. Running
+# under the documented minimum is not a supported configuration. A workable
+# split on a 16-thread / 64 GB host:
+#   sno_cluster_version: "4.20.42"   (RHOAI 3.4 supports OCP 4.19 – 4.20)
+#   sno_master_vcpu: 14
+#   sno_master_memory: 48
+#   sno_master_lvms_disk_size: 100
+sno_rhoai_enabled: false
+
+# OCP x.y releases RHOAI accepts. Checked twice: against sno_cluster_version
+# in 01 (seconds in, instead of after a two-hour install of 5.x — the
+# "stable" default) and against the live ClusterVersion in 07.
+# 4.19.0 – 4.19.8 are excluded separately: their Service Mesh ignores the
+# ClusterIP request of the data-science gateway, so the dashboard ends up
+# behind a LoadBalancer that never gets an IP on bare metal (article 7140413).
+sno_rhoai_supported_ocp: ["4.19", "4.20"]
+
+# Lab floor for the node, checked in 07 against the node's capacity.
+sno_rhoai_min_cpu: 12
+sno_rhoai_min_memory_gib: 40
+
+# RHOAI Operator subscription. 07 fails with the list of real channels if
+# this one is not in the catalog. "stable" always exists.
+sno_rhoai_channel: "stable"
+# Optional exact CSV, e.g. "rhods-operator.3.4.6". Empty = channel head.
+sno_rhoai_starting_csv: ""
+
+# DataScienceCluster components set to Managed; every other component in the
+# v2 schema is Removed. Dashboard + workbenches is the smallest useful set.
+# kserve additionally needs cert-manager, kueue/ray/trainingoperator need the
+# Kueue and cert-manager Operators — 07 does not install those.
+sno_rhoai_components:
+  - dashboard
+  - workbenches
+sno_rhoai_workbench_namespace: "rhods-notebooks"
+
+# Dashboard login. kubeadmin is not allowed to use RHOAI, so 07 adds an
+# htpasswd identity provider with this user, makes it cluster-admin and puts
+# it into rhods-admins (the RHOAI admin group). Needs `htpasswd` on the host
+# (httpd-tools / apache2-utils).
+# [CHANGE] sno_rhoai_admin_password — store it with ansible-vault.
+sno_rhoai_admin_user: "rhoai-admin"
+sno_rhoai_admin_password: "rhoai-admin"
+sno_rhoai_admin_group: "rhods-admins"
+
+# LVMS: the RHOAI Operator requires a default StorageClass with dynamic
+# provisioning, and an SNO has none. LVMS cannot use the install disk, so the
+# master needs a second disk. Layout "single": sno_master_lvms_disk_size > 0
+# adds one, addressed by WWN. Layout "baremetal": point
+# sno_rhoai_lvms_devices at one of sno_master_disks instead (data1 by default).
+sno_master_lvms_disk_size: 0
+sno_master_lvms_disk_wwn: "0x5000c500a1b2c321"
+sno_rhoai_lvms_devices: >-
+  {{ ['/dev/disk/by-id/wwn-' ~ (sno_master_disks | selectattr('name', 'equalto', 'data1') | map(attribute='wwn') | first)]
+     if sno_master_layout == 'baremetal'
+     else ['/dev/disk/by-id/wwn-' ~ sno_master_lvms_disk_wwn] }}
+sno_rhoai_lvms_device_class: "vg1"
+
+# In-cluster S3 for connections, pipelines and model storage. MinIO is not
+# used: its images are no longer publicly pullable (quay.io/minio/minio and
+# docker.io/minio/minio both refuse anonymous pulls). SeaweedFS is
+# Apache-2.0 and published on Docker Hub — one anonymous pull per install,
+# well inside the rate limit.
+sno_rhoai_s3_enabled: true
+sno_rhoai_s3_namespace: "rhoai-s3"
+sno_rhoai_s3_image: "docker.io/chrislusf/seaweedfs:4.55"
+sno_rhoai_s3_storage: "50Gi"
+sno_rhoai_s3_bucket: "rhoai"
+# [CHANGE] sno_rhoai_s3_secret_key — store it with ansible-vault.
+sno_rhoai_s3_access_key: "rhoai"
+sno_rhoai_s3_secret_key: "rhoai-s3-secret"
+# Data science project created with an S3 connection to the bucket above.
+# Empty = do not create one.
+sno_rhoai_demo_project: "rhoai-demo"
+
 # openshift-mcp-server — used by 04-deploy-mcp-server.yml
 # The pod runs on this host with hostNetwork, so sno_mcp_port is a host port and
 # must be free. 8080 is a common collision; 8082 is the default here for that

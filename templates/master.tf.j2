@@ -15,6 +15,17 @@ resource "libvirt_volume" "{{ sno_prefix }}_master0_0" {
   format = "qcow2"
   size   = {{ sno_master_disk_size }} * 1024 * 1024 * 1024
 }
+{% if sno_master_lvms_disk_size | int > 0 %}
+
+# Data disk for LVMS (07-openshift-ai.yml). LVMS cannot use the install disk;
+# the WWN gives it a stable /dev/disk/by-id path for the LVMCluster.
+resource "libvirt_volume" "{{ sno_prefix }}_master0_lvms" {
+  name   = "{{ sno_prefix }}_master0_lvms.qcow2"
+  pool   = libvirt_pool.default.name
+  format = "qcow2"
+  size   = {{ sno_master_lvms_disk_size }} * 1024 * 1024 * 1024
+}
+{% endif %}
 {% endif %}
 
 resource "libvirt_domain" "{{ sno_prefix }}_master0" {
@@ -58,6 +69,14 @@ resource "libvirt_domain" "{{ sno_prefix }}_master0" {
     volume_id = libvirt_volume.{{ sno_prefix }}_master0_0.id
     scsi      = true
   }
+{% if sno_master_lvms_disk_size | int > 0 %}
+
+  disk {
+    volume_id = libvirt_volume.{{ sno_prefix }}_master0_lvms.id
+    scsi      = true
+    wwn       = "{{ sno_master_lvms_disk_wwn }}"
+  }
+{% endif %}
 {% endif %}
 
 {% if sno_master_layout == 'baremetal' %}

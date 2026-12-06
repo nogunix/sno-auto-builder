@@ -1,0 +1,30 @@
+# Creates sno_rhoai_s3_bucket through `weed shell`; the image carries no S3
+# client. Re-created on every run (Jobs are immutable), and creating an
+# existing bucket is harmless, so the job is safe to repeat.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: seaweedfs-create-bucket
+  namespace: {{ sno_rhoai_s3_namespace }}
+spec:
+  backoffLimit: 6
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: create-bucket
+          image: {{ sno_rhoai_s3_image }}
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -e
+              M=seaweedfs.{{ sno_rhoai_s3_namespace }}.svc:9333
+              echo "s3.bucket.create -name {{ sno_rhoai_s3_bucket }}" | weed shell -master="$M"
+              echo "s3.bucket.list" | weed shell -master="$M" | grep -qw "{{ sno_rhoai_s3_bucket }}"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
