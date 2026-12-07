@@ -114,7 +114,7 @@
     - name: Add the workers to the HAProxy ingress backends
       ansible.builtin.lineinfile:
         path: /etc/haproxy/haproxy.cfg
-        insertafter: '^listen ingress-router-{{ item.0 }}$'
+        insertafter: '^\s+server {{ sno_masters[-1].name | regex_escape }} .*:{{ item.0 }} '
         regexp: '^\s+server {{ item.1.name | regex_escape }} .*:{{ item.0 }} '
         line: "  server {{ item.1.name }} {{ item.1.name }}.{{ sno_cluster_name }}.{{ sno_base_domain }}:{{ item.0 }} check inter 1s"
       loop: "{{ ['443', '80'] | product(sno_workers) | list }}"
@@ -208,9 +208,13 @@
         cmd: >-
           {{ sno_tf_dir }}/oc adm node-image create
           --dir {{ sno_worker_dir }}/{{ item.name }}
-          --registry-config {{ _sno_effective_pull_secret | default(sno_mirror_dir ~ '/containers/auth.json') }}
+          --registry-config {{ _registry_config }}
           --report
         creates: "{{ sno_worker_dir }}/{{ item.name }}/node.x86_64.iso"
+      vars:
+        _registry_config: >-
+          {{ _sno_effective_pull_secret
+             | default(sno_mirror_dir ~ '/containers/auth.json' if (sno_disconnected | bool) else sno_pull_secret_path) }}
       loop: "{{ sno_workers }}"
       loop_control:
         label: "{{ item.name }}"

@@ -93,8 +93,10 @@ sno_compact_master_disk_size: 100
 sno_compact_bastion_memory: 2
 # KSM (kernel same-page merging) deduplicates the identical RHCOS pages of
 # the three masters (25-40 % in practice). 01 warns when it is off; true lets
-# 01 switch it on (/sys/kernel/mm/ksm/run = 1, not persistent across reboots
-# — enable ksm.service / ksmtuned for that).
+# 01 switch it on (/sys/kernel/mm/ksm/run = 1) and tune the scan rate
+# (advisor_mode = scan-time on Linux 6.7+, or pages_to_scan = 2000 on older
+# kernels; not persistent across reboots — enable ksm.service / ksmtuned for
+# that).
 sno_enable_ksm: false
 
 # Master nodes. "sno" uses the first entry, "compact" the first three.

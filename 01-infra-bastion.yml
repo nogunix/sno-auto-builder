@@ -82,16 +82,35 @@
       failed_when: false
       when: sno_topology == 'compact'
 
-    - name: Enable KSM on the host (sno_enable_ksm)
+    - name: Enable and tune KSM on the host (sno_enable_ksm)
       ansible.builtin.shell:
-        cmd: echo 1 > /sys/kernel/mm/ksm/run
+        cmd: |
+          set -euo pipefail
+          changed=0
+          if [ "$(cat /sys/kernel/mm/ksm/run)" != "1" ]; then
+            echo 1 > /sys/kernel/mm/ksm/run
+            changed=1
+          fi
+          if [ -w /sys/kernel/mm/ksm/advisor_mode ]; then
+            if ! grep -q '\[scan-time\]' /sys/kernel/mm/ksm/advisor_mode; then
+              echo scan-time > /sys/kernel/mm/ksm/advisor_mode
+              changed=1
+            fi
+          elif [ -w /sys/kernel/mm/ksm/pages_to_scan ] && [ "$(cat /sys/kernel/mm/ksm/pages_to_scan)" -lt 2000 ]; then
+            echo 2000 > /sys/kernel/mm/ksm/pages_to_scan
+            changed=1
+          fi
+          if [ "$changed" -eq 1 ]; then
+            echo CHANGED
+          fi
+        executable: /bin/bash
       become: true
-      changed_when: true
+      register: _sno_ksm_enable
+      changed_when: "'CHANGED' in _sno_ksm_enable.stdout"
       when:
         - sno_topology == 'compact'
         - sno_enable_ksm | bool
         - _sno_ksm_run.content is defined
-        - (_sno_ksm_run.content | b64decode | trim) != '1'
 
     - name: Warn that KSM is off (compact topology)
       ansible.builtin.debug:
