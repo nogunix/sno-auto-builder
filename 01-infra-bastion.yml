@@ -346,7 +346,11 @@
         label: "{{ item.name }}"
       become: true
       when: _sno_haproxy_cfg.stat.exists
-      notify: Restart dnsmasq
+      # HAProxy resolves server hostnames only when it (re)loads, so a changed
+      # master IP needs a reload even though the server lines stay the same.
+      notify:
+        - Restart dnsmasq
+        - Reload haproxy
 
     # Same server lines helper_node.sh.j2 writes, byte for byte.
     - name: Keep the bastion's HAProxy master backends in step with sno_masters

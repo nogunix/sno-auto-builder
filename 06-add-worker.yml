@@ -102,7 +102,10 @@
       loop: "{{ sno_workers }}"
       loop_control:
         label: "{{ item.name }}"
-      notify: Restart dnsmasq
+      # HAProxy resolves server hostnames only when it (re)loads.
+      notify:
+        - Restart dnsmasq
+        - Reload haproxy
 
     # helper_node.sh only knows the masters. Routers follow the worker role,
     # so a joined worker can take one over; without a backend line its
@@ -179,16 +182,26 @@
         label: "{{ item.name }}"
       register: _sno_iso_config
 
-    - name: Remove node ISOs built from a different config
+    # The record goes first: if the run stops after the rebuild but before
+    # the new record is written, there is no record at all and the next run
+    # rebuilds again, instead of pairing the new ISO with the old record.
+    - name: Remove node ISOs built from a different config, record first
       ansible.builtin.file:
-        path: "{{ sno_worker_dir }}/{{ item.0.item.name }}/node.x86_64.iso"
+        path: "{{ sno_worker_dir }}/{{ item.0 }}/{{ item.1 }}"
         state: absent
-      loop: "{{ _sno_nodes_config.results | zip(_sno_iso_config.results) | list }}"
+      loop: "{{ _sno_stale_isos | product(['node.x86_64.iso.nodes-config.yaml', 'node.x86_64.iso']) | list }}"
       loop_control:
-        label: "{{ item.0.item.name }}"
-      when: >-
-        not item.1.stat.exists
-        or item.1.stat.checksum != (item.0.checksum | default(''))
+        label: "{{ item.0 }}/{{ item.1 }}"
+      vars:
+        # Workers whose record is missing or differs from nodes-config.yaml.
+        _sno_stale_isos: >-
+          {% set ns = namespace(out=[]) -%}
+          {% for _cfg, _rec in _sno_nodes_config.results | zip(_sno_iso_config.results) -%}
+            {% if not _rec.stat.exists or _rec.stat.checksum != (_cfg.checksum | default('')) -%}
+              {% set ns.out = ns.out + [_cfg.item.name] -%}
+            {% endif -%}
+          {% endfor -%}
+          {{ ns.out }}
 
     - name: Create the node ISOs (oc adm node-image create)
       ansible.builtin.command:

@@ -215,7 +215,7 @@ fi
 
 echo "==> compact -> sno: 02 prunes master1/master2"
 if ansible-playbook -i "$REPO_ROOT/test/inventory" "${LIMIT_ARGS[@]}" \
-     "${OVERRIDES[@]}" "$REPO_ROOT/02-create-sno-cluster.yml" \
+     "${OVERRIDES[@]}" -e sno_topology=sno "$REPO_ROOT/02-create-sno-cluster.yml" \
      >"$WORKDIR/back-to-sno.log" 2>&1; then
   [ -f "$WORKDIR/work/sno01_cluster_master0.tf" ] || { echo "!! master0 file missing after the sno run" >&2; rc=1; }
   for m in master1 master2; do
