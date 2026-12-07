@@ -88,7 +88,7 @@ resource "libvirt_volume" "{{ sno_prefix }}_bastion0_data" {
 resource "libvirt_domain" "{{ sno_prefix }}_bastion0" {
   name      = "{{ sno_prefix }}_bastion0"
   vcpu      = {{ sno_bastion_vcpu }}
-  memory    = {{ sno_bastion_memory }} * 1024
+  memory    = {{ sno_effective_bastion_memory | trim }} * 1024
   autostart = true
 
   cpu {

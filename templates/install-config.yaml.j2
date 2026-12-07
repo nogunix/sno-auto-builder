@@ -5,9 +5,11 @@ metadata:
 compute:
 - name: worker
   replicas: 0
+{#  compute stays 0 in both topologies: a compact cluster's masters are
+    schedulable, and workers join day 2 through 06-add-worker.yml. #}
 controlPlane:
   name: master
-  replicas: 1
+  replicas: {{ sno_masters | length }}
 networking:
   clusterNetwork:
   - cidr: 10.128.0.0/14

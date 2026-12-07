@@ -81,6 +81,20 @@ MASTER_MEM=$(_var sno_master_memory)
 BASTION_MEM=$(_var sno_bastion_memory)
 MASTER_DISK=$(_var sno_master_disk_size)
 BASTION_DISK=$(_var sno_bastion_disk_size)
+# Compact topology: three masters with their own sizing, and a smaller
+# bastion unless disconnected. Mirrors the sno_effective_* vars in vars.yml.
+TOPOLOGY=$(_var sno_topology)
+MASTER_COUNT=1
+if [[ "$TOPOLOGY" == "compact" ]]; then
+    MASTER_COUNT=3
+    MASTER_MEM=$(_var sno_compact_master_memory)
+    MASTER_DISK=$(_var sno_compact_master_disk_size)
+    # YAML/Ansible accept True, yes, on, ... as true.
+    case "$(_var sno_disconnected | tr '[:upper:]' '[:lower:]')" in
+        true|yes|on|1) ;;
+        *) BASTION_MEM=$(_var sno_compact_bastion_memory) ;;
+    esac
+fi
 
 VIRSH="virsh -c qemu:///system"
 
@@ -144,7 +158,7 @@ preflight() {
         fi
     done
 
-    if ansible-galaxy collection list ansible.posix 2>/dev/null | grep -q ansible.posix; then
+    if grep -q ansible.posix <<< "$(ansible-galaxy collection list ansible.posix 2>/dev/null)"; then
         echo "  [OK]   ansible.posix collection installed"
     else
         echo "  [FAIL] ansible.posix missing - run: ansible-galaxy collection install -r requirements.yml"; rc=1
@@ -177,7 +191,7 @@ preflight() {
         rc=1
     fi
 
-    local need_mem=$((MASTER_MEM + BASTION_MEM)) avail_mem
+    local need_mem=$((MASTER_COUNT * MASTER_MEM + BASTION_MEM)) avail_mem
     avail_mem=$(awk '/MemAvailable/ {printf "%d", $2/1024/1024}' /proc/meminfo)
     if [[ $avail_mem -ge $need_mem ]]; then
         echo "  [OK]   memory: ${avail_mem}G available, ${need_mem}G needed"
@@ -185,7 +199,7 @@ preflight() {
         echo "  [WARN] memory: ${avail_mem}G available, ${need_mem}G needed (VMs may fail to start)"
     fi
 
-    local need_disk=$((MASTER_DISK + BASTION_DISK + 10)) avail_disk
+    local need_disk=$((MASTER_COUNT * MASTER_DISK + BASTION_DISK + 10)) avail_disk
     avail_disk=$(df -BG --output=avail "$(dirname "$BASE_DIR")" | tail -1 | tr -dc '0-9')
     if [[ $avail_disk -ge $need_disk ]]; then
         echo "  [OK]   disk: ${avail_disk}G available under $(dirname "$BASE_DIR"), ${need_disk}G needed"
@@ -195,8 +209,11 @@ preflight() {
 
     # Leftovers from an earlier run would make this cycle non-representative.
     local leftovers=""
-    $VIRSH list --all --name 2>/dev/null | grep -qx "${PREFIX}_master0"  && leftovers+=" ${PREFIX}_master0"
-    $VIRSH list --all --name 2>/dev/null | grep -qx "${PREFIX}_bastion0" && leftovers+=" ${PREFIX}_bastion0"
+    local m domains
+    domains=$($VIRSH list --all --name 2>/dev/null || true)
+    for m in master0 master1 master2 bastion0; do
+        grep -qx "${PREFIX}_${m}" <<< "$domains" && leftovers+=" ${PREFIX}_${m}"
+    done
     [[ -d "$BASE_DIR" ]] && leftovers+=" ${BASE_DIR}"
     if [[ -n "$leftovers" ]]; then
         echo "  [WARN] leftovers from a previous run:${leftovers}"

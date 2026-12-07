@@ -72,6 +72,10 @@ check.
 A [disconnected install](#disconnected-installs) puts a mirror registry on the
 bastion and needs ≥ 100 GB there instead of 20 GB.
 
+A [compact three-master cluster](#compact-ha-cluster-and-day-2-workers)
+(`sno_topology: compact`) needs 14 vCPU / 50 GB RAM for its VMs and is sized
+for a 64 GB / 8c16t host with KSM enabled.
+
 ## Prerequisites
 
 - Fedora / RHEL 9+ / CentOS Stream 9+ / Ubuntu 22.04+ + libvirt/KVM
@@ -426,6 +430,102 @@ sno_master_disk_size: 200 # more disk for persistent volumes
 ```
 
 The bastion VM (DNS, proxy, HAProxy, NFS, chrony) is lightweight and rarely needs more than the default 2 vCPU / 4 GB.
+
+## Compact HA cluster and day-2 workers
+
+SNO cannot exercise anything that needs more than one control-plane node: etcd
+quorum, HA API and ingress, MachineConfig rolling updates, node drain and
+reboot, multi-node scheduling. `sno_topology: compact` installs a three-node
+compact cluster instead — three schedulable masters (`controlPlane.replicas: 3`,
+`compute.replicas: 0`) — and `06-add-worker.yml` grows it into a multi-node
+cluster with dedicated workers once it is steady.
+
+A five-node day-0 install (3 masters + 2 workers) would allocate 66–74 GB
+(8–12 GB workers; 74 GB with the default `sno_worker_memory: 12`) and pull
+images on all five nodes at once, which on a 64 GB host means swapping and
+etcd timeouts. Starting compact and adding workers later avoids both.
+
+| VM | vCPU | RAM | Disk |
+|---|---|---|---|
+| bastion | 2 | 2 GB (4 GB if disconnected) | 20 GB |
+| master × 3 | 4 | 16 GB | 100 GB thin qcow2 |
+| **day-0 total** | **14** | **50 GB** | ~90–115 GB actually used |
+| worker × 1–2 (day 2) | 4 | 12 GB | 100 GB thin qcow2 |
+
+4 vCPU / 16 GB / 100 GB is the Agent installer's control-plane floor, not the
+8 vCPU / 120 GB it recommends. Override with `sno_compact_master_*`.
+
+### KSM
+
+The three masters run the same RHCOS image, and kernel same-page merging
+typically saves 25–40 % of their memory (~30–38 GB RSS for the 50 GB
+allocated). That is what makes the topology fit a 64 GB host. `01` reads
+`/sys/kernel/mm/ksm/run` and warns when it is off; `sno_enable_ksm: true`
+lets it switch KSM on instead. Either way that is not persistent — to keep it
+across reboots:
+
+```bash
+sudo systemctl enable --now ksm ksmtuned   # where these units exist (RHEL: qemu-kvm-common)
+# or: echo 1 | sudo tee /sys/kernel/mm/ksm/run   (until next boot)
+```
+
+### Usage
+
+```yaml
+# vars.yml
+sno_topology: "compact"
+```
+
+```bash
+ansible-playbook 01-infra-bastion.yml
+ansible-playbook 02-create-sno-cluster.yml
+```
+
+The masters come from `sno_master_nodes` (master0 keeps `sno_master_ip` /
+`sno_master_mac`; master1 and master2 default to `.11` / `.12`). master0 is the
+rendezvous host. The bastion resolves all three and its HAProxy balances API
+(6443), machine-config (22623) and ingress (80/443) across them — platform
+`none` requires exactly that external DNS and load balancer. Both master
+layouts (`single`, `baremetal`) work; in `baremetal` each master needs its own
+`nics`. `05-baremetal-day2.yml` stays SNO-only.
+
+### Adding workers
+
+```bash
+ansible-playbook 06-add-worker.yml
+```
+
+`06` builds a node ISO per worker with `oc adm node-image create`, boots one VM
+per worker, adds each to the bastion's DNS and — so routers that move onto a
+worker stay reachable — to HAProxy's 80/443 backends
+(`sno_worker_haproxy_ingress`). It works on SNO and compact clusters, in either
+layout. Every worker in `sno_workers` is processed, each with its own asset
+directory (`sno_worker_dir/<name>/`), OpenTofu file and targeted apply, so
+adding `worker1` to the list later leaves `worker0` untouched:
+
+```yaml
+sno_workers:
+  - name: "{{ sno_worker_name }}"
+    ip: "{{ sno_worker_ip }}"
+    nics: "{{ sno_worker_nics }}"
+    mgmt_vlan_ip: "{{ sno_mgmt_vlan_worker_ip }}"
+  - name: worker1
+    ip: "192.168.10.21"
+    nics:
+      - {name: eno1, mac: "52:54:00:26:a1:50", network: sno}
+      - {name: eno2, mac: "52:54:00:26:a1:51", network: sno}
+      - {name: eno3, mac: "52:54:00:26:a1:52", network: storage}
+    mgmt_vlan_ip: "192.168.120.21"
+```
+
+In layout `single` a worker uses only its first `network: sno` NIC. CSRs are
+left for you to approve (`oc get csr`, `oc adm certificate approve`) unless
+`sno_worker_approve_csrs: true`.
+
+A worker created by an older `06` (assets directly in `sno_worker_dir`) gets a
+fresh ISO in its own directory on the next run, and its domain is replaced once
+because the ISO path changed. It keeps its root volume and boots from disk, so
+this costs a reboot, not a reinstall.
 
 ## OpenShift AI
 

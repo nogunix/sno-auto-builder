@@ -2,7 +2,9 @@ apiVersion: v1beta1
 kind: AgentConfig
 metadata:
   name: {{ sno_cluster_name }}
-rendezvousIP: {{ sno_master_ip }}
+{#  The rendezvous host runs assisted-service for the whole install; it is
+    always the first master (master0), in both topologies. #}
+rendezvousIP: {{ sno_masters[0].ip }}
 {% if sno_additional_ntp_sources %}
 additionalNTPSources:
 {% for _ntp in sno_additional_ntp_sources %}
@@ -10,21 +12,22 @@ additionalNTPSources:
 {% endfor %}
 {% endif %}
 hosts:
-  - hostname: master0.{{ sno_cluster_name }}.{{ sno_base_domain }}
+{% for _m in sno_masters %}
+  - hostname: {{ _m.name }}.{{ sno_cluster_name }}.{{ sno_base_domain }}
     role: master
 {% if sno_master_layout == 'baremetal' %}
 {#  Bare-metal-like layout: the target disk is the second SCSI disk, so it is
     picked by WWN (udev ID_WWN_WITH_EXTENSION), not by /dev/sdX. #}
     rootDeviceHints:
-{{ sno_master_root_device_hints | to_nice_yaml(indent=2) | trim | indent(6, true) }}
+{{ _m.root_device_hints | default(sno_master_root_device_hints) | to_nice_yaml(indent=2) | trim | indent(6, true) }}
     interfaces:
-{% for _nic in sno_master_nics %}
+{% for _nic in _m.nics %}
       - name: {{ _nic.name }}
         macAddress: {{ _nic.mac }}
 {% endfor %}
     networkConfig:
       interfaces:
-{% for _nic in sno_master_nics if _nic.network == 'sno' %}
+{% for _nic in _m.nics if _nic.network == 'sno' %}
         - name: {{ _nic.name }}
           type: ethernet
           state: up
@@ -38,13 +41,13 @@ hosts:
             options:
               miimon: "100"
             port:
-{% for _nic in sno_master_nics if _nic.network == 'sno' %}
+{% for _nic in _m.nics if _nic.network == 'sno' %}
               - {{ _nic.name }}
 {% endfor %}
           ipv4:
             enabled: true
             address:
-              - ip: {{ sno_master_ip }}
+              - ip: {{ _m.ip }}
                 prefix-length: {{ sno_machine_network.split('/')[1] }}
             dhcp: false
           ipv6:
@@ -69,17 +72,17 @@ hosts:
       deviceName: /dev/sda
     interfaces:
       - name: {{ sno_interface }}
-        macAddress: {{ sno_master_mac }}
+        macAddress: {{ _m.mac }}
     networkConfig:
       interfaces:
         - name: {{ sno_interface }}
           type: ethernet
           state: up
-          mac-address: {{ sno_master_mac }}
+          mac-address: {{ _m.mac }}
           ipv4:
             enabled: true
             address:
-              - ip: {{ sno_master_ip }}
+              - ip: {{ _m.ip }}
                 prefix-length: 24
             dhcp: false
       dns-resolver:
@@ -93,3 +96,4 @@ hosts:
             next-hop-interface: {{ sno_interface }}
             table-id: 254
 {% endif %}
+{% endfor %}

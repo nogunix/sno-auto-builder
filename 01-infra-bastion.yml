@@ -63,6 +63,71 @@
           "stable-4.22"), or set sno_check_cpu_level: false to skip this check.
       when: _sno_cpu_v3 is not skipped
 
+    - name: Assert the cluster topology is known
+      ansible.builtin.assert:
+        that:
+          - sno_topology in ['sno', 'compact']
+          - sno_master_nodes | length >= (3 if sno_topology == 'compact' else 1)
+        fail_msg: >-
+          sno_topology must be "sno" or "compact" (got "{{ sno_topology }}"),
+          and "compact" needs three entries in sno_master_nodes.
+
+    # Three identical RHCOS masters share most of their pages; KSM merging them
+    # is what makes 3 x 16 GB fit on a 64 GB host. Off on many distros by
+    # default (Fedora/RHEL leave it to ksmtuned, Ubuntu to nothing).
+    - name: Read the host KSM state (compact topology)
+      ansible.builtin.slurp:
+        src: /sys/kernel/mm/ksm/run
+      register: _sno_ksm_run
+      failed_when: false
+      when: sno_topology == 'compact'
+
+    - name: Enable and tune KSM on the host (sno_enable_ksm)
+      ansible.builtin.shell:
+        cmd: |
+          set -euo pipefail
+          changed=0
+          if [ "$(cat /sys/kernel/mm/ksm/run)" != "1" ]; then
+            echo 1 > /sys/kernel/mm/ksm/run
+            changed=1
+          fi
+          if [ -w /sys/kernel/mm/ksm/advisor_mode ]; then
+            if ! grep -q '\[scan-time\]' /sys/kernel/mm/ksm/advisor_mode; then
+              echo scan-time > /sys/kernel/mm/ksm/advisor_mode
+              changed=1
+            fi
+          elif [ -w /sys/kernel/mm/ksm/pages_to_scan ] && [ "$(cat /sys/kernel/mm/ksm/pages_to_scan)" -lt 2000 ]; then
+            echo 2000 > /sys/kernel/mm/ksm/pages_to_scan
+            changed=1
+          fi
+          if [ "$changed" -eq 1 ]; then
+            echo CHANGED
+          fi
+        executable: /bin/bash
+      become: true
+      register: _sno_ksm_enable
+      changed_when: "'CHANGED' in _sno_ksm_enable.stdout"
+      when:
+        - sno_topology == 'compact'
+        - sno_enable_ksm | bool
+        - _sno_ksm_run.content is defined
+
+    - name: Warn that KSM is off (compact topology)
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: KSM is {{ 'unavailable' if _sno_ksm_run.content is not defined
+          else 'off (/sys/kernel/mm/ksm/run = ' ~ (_sno_ksm_run.content | b64decode | trim) ~ ')' }}
+          on this host. The compact topology allocates
+          {{ (sno_effective_master_memory | int) * 3 + (sno_effective_bastion_memory | int) }} GB
+          to VMs and relies on KSM deduplicating the three RHCOS masters to fit
+          a 64 GB host; without it expect swapping and etcd timeouts during the
+          install. Enable it with `echo 1 | sudo tee /sys/kernel/mm/ksm/run`
+          (or ksm.service / ksmtuned to persist it), or set sno_enable_ksm: true.
+      when:
+        - sno_topology == 'compact'
+        - not (sno_enable_ksm | bool) or _sno_ksm_run.content is not defined
+        - _sno_ksm_run.content is not defined or (_sno_ksm_run.content | b64decode | trim) != '1'
+
     - name: Ensure policycoreutils-python-utils is installed (provides semanage)
       ansible.builtin.dnf:
         name: policycoreutils-python-utils
@@ -145,12 +210,28 @@
         - pool.tf
         - default_network.tf
         - "{{ sno_prefix }}_network.tf"
-        - "{{ sno_prefix }}_cluster_master0.tf"
 
-    - name: Remove SNO master domain from OpenTofu state if present (managed by 02-create-sno-cluster.yml)
+    # Every master file, not only the current topology's: one left over from
+    # a compact run would otherwise be applied here with the infrastructure.
+    - name: Find master manifests (managed by 02-create-sno-cluster.yml)
+      ansible.builtin.find:
+        paths: "{{ sno_tf_dir }}"
+        patterns: "{{ sno_prefix }}_cluster_*.tf"
+      register: _sno_master_tf_files
+
+    - name: Remove master manifests before the infrastructure apply
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ _sno_master_tf_files.files }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+
+    - name: Remove master domains from OpenTofu state if present (managed by 02-create-sno-cluster.yml)
       ansible.builtin.command:
-        cmd: tofu state rm libvirt_domain.{{ sno_prefix }}_master0
+        cmd: tofu state rm libvirt_domain.{{ sno_prefix }}_{{ item }}
         chdir: "{{ sno_tf_dir }}"
+      loop: "{{ sno_master_nodes | map(attribute='name') | list }}"
       failed_when: false
       changed_when: false
 
@@ -263,6 +344,56 @@
           become: true
           changed_when: true
 
+    # Outside the helper_node.sh guard on purpose: helper_node.sh writes the
+    # master hosts entries and HAProxy backends only on first setup, so a
+    # bastion set up as SNO and re-used after switching sno_topology to
+    # compact (or back) would keep routing the VIPs to the old master set.
+    # On a fresh bastion these lines already match and nothing changes.
+    - name: Check that helper_node.sh has configured HAProxy
+      ansible.builtin.stat:
+        path: /etc/haproxy/haproxy.cfg
+      register: _sno_haproxy_cfg
+
+    - name: Keep the bastion's master hosts entries in step with sno_masters
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '\s{{ (item.name ~ "." ~ sno_cluster_name ~ "." ~ sno_base_domain) | regex_escape }}(\s|$)'
+        line: "{{ item.ip }} {{ item.name }}.{{ sno_cluster_name }}.{{ sno_base_domain }} {{ item.name }}"
+        state: "{{ 'present' if item in sno_masters else 'absent' }}"
+      loop: "{{ sno_master_nodes }}"
+      loop_control:
+        label: "{{ item.name }}"
+      become: true
+      when: _sno_haproxy_cfg.stat.exists
+      # HAProxy resolves server hostnames only when it (re)loads, so a changed
+      # master IP needs a reload even though the server lines stay the same.
+      notify:
+        - Restart dnsmasq
+        - Reload haproxy
+
+    # Same server lines helper_node.sh.j2 writes, byte for byte.
+    - name: Keep the bastion's HAProxy master backends in step with sno_masters
+      ansible.builtin.lineinfile:
+        path: /etc/haproxy/haproxy.cfg
+        insertafter: '^listen {{ item.0.listen }}$'
+        regexp: '^\s+server {{ item.1.name | regex_escape }} .*:{{ item.0.port }} '
+        line: >-
+          {{ '  server ' ~ item.1.name ~ ' ' ~ item.1.name ~ '.' ~ sno_cluster_name ~ '.' ~ sno_base_domain
+             ~ ':' ~ item.0.port ~ ' ' ~ item.0.opts }}
+        state: "{{ 'present' if item.1 in sno_masters else 'absent' }}"
+      loop: "{{ _sno_haproxy_listens | product(sno_master_nodes) | list }}"
+      loop_control:
+        label: "{{ item.1.name }}:{{ item.0.port }}"
+      vars:
+        _sno_haproxy_listens:
+          - {listen: api-server-6443, port: '6443', opts: 'weight 1 verify none check check-ssl inter 10s fall 2 rise 3'}
+          - {listen: machine-config-server-22623, port: '22623', opts: 'check inter 1s'}
+          - {listen: ingress-router-443, port: '443', opts: 'check inter 1s'}
+          - {listen: ingress-router-80, port: '80', opts: 'check inter 1s'}
+      become: true
+      when: _sno_haproxy_cfg.stat.exists
+      notify: Reload haproxy
+
     # Outside the helper_node.sh guard above on purpose: the registry has to
     # come up on a re-run too, where the bastion is already configured.
     - name: Run the mirror registry on the bastion
@@ -280,6 +411,18 @@
         - sno_mirror_registry_type == 'omr'
 
   handlers:
+    - name: Restart dnsmasq
+      ansible.builtin.systemd_service:
+        name: dnsmasq
+        state: restarted
+      become: true
+
+    - name: Reload haproxy
+      ansible.builtin.systemd_service:
+        name: haproxy
+        state: reloaded
+      become: true
+
     # Notified by tasks/mirror-registry.yml when the certificate or the Quadlet
     # unit changes. It lives here rather than in the tasks file because only a
     # play can declare handlers.

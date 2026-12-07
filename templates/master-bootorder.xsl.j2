@@ -1,5 +1,8 @@
 <?xml version="1.0"?>
-<!-- Rendered by 02-create-sno-cluster.yml for sno_master_layout: baremetal.
+{% set _m = _sno_master | default(sno_masters[0]) %}
+{% set _sno_root_wwn = (_m.root_device_hints | default(sno_master_root_device_hints)).wwn %}
+<!-- Rendered by 02-create-sno-cluster.yml for sno_master_layout: baremetal,
+     once per master.
      Per-device boot order: the rootDeviceHints disk first, then the agent ISO.
      Legacy BIOS "boot dev=hd" only tries the FIRST disk, which here is a data
      disk on purpose; the node then falls through to the ISO after the
@@ -11,7 +14,7 @@
     <xsl:copy><xsl:apply-templates select="node()|@*"/></xsl:copy>
   </xsl:template>
   <xsl:template match="/domain/os/boot"/>
-  <xsl:template match="/domain/devices/disk[wwn='{{ sno_master_root_device_hints.wwn }}']">
+  <xsl:template match="/domain/devices/disk[wwn='{{ _sno_root_wwn }}']">
     <xsl:copy>
       <xsl:apply-templates select="node()|@*"/>
       <boot order="1"/>

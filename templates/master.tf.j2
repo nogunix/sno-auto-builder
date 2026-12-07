@@ -1,7 +1,12 @@
+{#  Rendered once per master by 02-create-sno-cluster.yml, with _sno_master set
+    to one entry of sno_masters. Without it (test-render.yml's default render)
+    the first master is used, which for sno_topology "sno" is the only one. #}
+{% set _m = _sno_master | default(sno_masters[0]) %}
+{% set _n = sno_prefix ~ '_' ~ _m.name %}
 {% if sno_master_layout == 'baremetal' %}
-{% for _d in sno_master_disks %}
-resource "libvirt_volume" "{{ sno_prefix }}_master0_{{ _d.name }}" {
-  name   = "{{ sno_prefix }}_master0_{{ _d.name }}.qcow2"
+{% for _d in _m.disks | default(sno_master_disks) %}
+resource "libvirt_volume" "{{ _n }}_{{ _d.name }}" {
+  name   = "{{ _n }}_{{ _d.name }}.qcow2"
   pool   = libvirt_pool.default.name
   format = "qcow2"
   size   = {{ _d.size }} * 1024 * 1024 * 1024
@@ -9,18 +14,18 @@ resource "libvirt_volume" "{{ sno_prefix }}_master0_{{ _d.name }}" {
 
 {% endfor %}
 {% else %}
-resource "libvirt_volume" "{{ sno_prefix }}_master0_0" {
-  name   = "{{ sno_prefix }}_master0_0.qcow2"
+resource "libvirt_volume" "{{ _n }}_0" {
+  name   = "{{ _n }}_0.qcow2"
   pool   = libvirt_pool.default.name
   format = "qcow2"
-  size   = {{ sno_master_disk_size }} * 1024 * 1024 * 1024
+  size   = {{ sno_effective_master_disk_size }} * 1024 * 1024 * 1024
 }
 {% if sno_master_lvms_disk_size | int > 0 %}
 
 # Data disk for LVMS (07-openshift-ai.yml). LVMS cannot use the install disk;
 # the WWN gives it a stable /dev/disk/by-id path for the LVMCluster.
-resource "libvirt_volume" "{{ sno_prefix }}_master0_lvms" {
-  name   = "{{ sno_prefix }}_master0_lvms.qcow2"
+resource "libvirt_volume" "{{ _n }}_lvms" {
+  name   = "{{ _n }}_lvms.qcow2"
   pool   = libvirt_pool.default.name
   format = "qcow2"
   size   = {{ sno_master_lvms_disk_size }} * 1024 * 1024 * 1024
@@ -28,10 +33,10 @@ resource "libvirt_volume" "{{ sno_prefix }}_master0_lvms" {
 {% endif %}
 {% endif %}
 
-resource "libvirt_domain" "{{ sno_prefix }}_master0" {
-  name      = "{{ sno_prefix }}_master0"
-  vcpu      = {{ sno_master_vcpu }}
-  memory    = {{ sno_master_memory }} * 1024
+resource "libvirt_domain" "{{ _n }}" {
+  name      = "{{ _n }}"
+  vcpu      = {{ sno_effective_master_vcpu }}
+  memory    = {{ sno_effective_master_memory }} * 1024
   autostart = true
 
   cpu {
@@ -39,7 +44,7 @@ resource "libvirt_domain" "{{ sno_prefix }}_master0" {
   }
 
 {% if sno_master_layout == 'baremetal' %}
-{% for _nic in sno_master_nics %}
+{% for _nic in _m.nics %}
   network_interface {
     network_id = libvirt_network.{{ sno_prefix }}_{{ 'network' if _nic.network == 'sno' else 'storage' }}.id
     mac        = "{{ _nic.mac }}"
@@ -48,7 +53,7 @@ resource "libvirt_domain" "{{ sno_prefix }}_master0" {
 {% else %}
   network_interface {
     network_id = libvirt_network.{{ sno_prefix }}_network.id
-    mac        = "{{ sno_master_mac }}"
+    mac        = "{{ _m.mac }}"
   }
 {% endif %}
 
@@ -57,22 +62,22 @@ resource "libvirt_domain" "{{ sno_prefix }}_master0" {
   }
 
 {% if sno_master_layout == 'baremetal' %}
-{% for _d in sno_master_disks %}
+{% for _d in _m.disks | default(sno_master_disks) %}
   disk {
-    volume_id = libvirt_volume.{{ sno_prefix }}_master0_{{ _d.name }}.id
+    volume_id = libvirt_volume.{{ _n }}_{{ _d.name }}.id
     scsi      = true
     wwn       = "{{ _d.wwn }}"
   }
 {% endfor %}
 {% else %}
   disk {
-    volume_id = libvirt_volume.{{ sno_prefix }}_master0_0.id
+    volume_id = libvirt_volume.{{ _n }}_0.id
     scsi      = true
   }
 {% if sno_master_lvms_disk_size | int > 0 %}
 
   disk {
-    volume_id = libvirt_volume.{{ sno_prefix }}_master0_lvms.id
+    volume_id = libvirt_volume.{{ _n }}_lvms.id
     scsi      = true
     wwn       = "{{ sno_master_lvms_disk_wwn }}"
   }
@@ -83,7 +88,7 @@ resource "libvirt_domain" "{{ sno_prefix }}_master0" {
   # Boot order per device (root disk, then ISO) instead of boot_device; see
   # master-bootorder.xsl.
   xml {
-    xslt = file("${path.module}/{{ sno_prefix }}_master0-bootorder.xsl")
+    xslt = file("${path.module}/{{ _n }}-bootorder.xsl")
   }
 {% else %}
   boot_device {

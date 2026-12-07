@@ -317,6 +317,123 @@
           - sno_cluster_name in _test_api_hosts_line
           - sno_base_domain in _test_api_hosts_line
 
+    # --- Topology (mirrors 02 + 06 + 99) ---
+    - name: Assert the derived master list follows sno_topology
+      ansible.builtin.assert:
+        that:
+          - sno_masters | length == 1
+          - sno_masters[0].ip == sno_master_ip
+          - sno_masters[0].mac == sno_master_mac
+          - _compact | length == 3
+          - _compact | map(attribute='name') | list == ['master0', 'master1', 'master2']
+          - sno_effective_master_memory | int == sno_master_memory | int
+      vars:
+        _compact: "{{ sno_master_nodes[:3] }}"
+
+    - name: Create master files as a compact run would have left them
+      ansible.builtin.file:
+        path: "{{ sno_tf_dir }}/{{ sno_prefix }}_cluster_{{ item }}.tf"
+        state: touch
+        mode: "0644"
+      loop: [master0, master1, master2]
+
+    - name: Find master manifests left by an earlier run
+      ansible.builtin.find:
+        paths: "{{ sno_tf_dir }}"
+        patterns:
+          - "{{ sno_prefix }}_cluster_*.tf"
+          - "{{ sno_prefix }}_*-bootorder.xsl"
+      register: _test_old_master_files
+
+    # Same expression as 02: back on "sno", master1/master2 must go.
+    - name: Compute the files 02 would remove
+      ansible.builtin.set_fact:
+        _test_stale: "{{ _test_old_master_files.files | map(attribute='path') | difference(_sno_wanted) | map('basename') | sort }}"
+      vars:
+        _sno_wanted: >-
+          {{ sno_masters
+             | map(attribute='name')
+             | map('regex_replace', '^', sno_tf_dir ~ '/' ~ sno_prefix ~ '_cluster_') | map('regex_replace', '$', '.tf')
+             | list
+             + (sno_masters
+                | map(attribute='name')
+                | map('regex_replace', '^', sno_tf_dir ~ '/' ~ sno_prefix ~ '_') | map('regex_replace', '$', '-bootorder.xsl')
+                | list
+                if sno_master_layout == 'baremetal' else []) }}
+
+    - name: Assert only the masters outside the topology are pruned
+      ansible.builtin.assert:
+        that:
+          - _test_stale == [sno_prefix ~ '_cluster_master1.tf', sno_prefix ~ '_cluster_master2.tf']
+        fail_msg: "02 would remove {{ _test_stale }}"
+
+    - name: Check MAC uniqueness the way 02 does (duplicate on purpose)
+      ansible.builtin.set_fact:
+        _test_dup_ok: "{{ _macs | unique | list | length == _macs | length }}"
+        _test_real_ok: "{{ _real | unique | list | length == _real | length }}"
+      vars:
+        _macs: "{{ sno_master_nodes[:2] | map(attribute='mac') | list + [sno_master_nodes[0].mac] }}"
+        _real: "{{ sno_master_nodes[:3] | map(attribute='nics') | flatten | map(attribute='mac') | list }}"
+
+    - name: Assert the MAC check catches a duplicate and passes the defaults
+      ansible.builtin.assert:
+        that:
+          - not (_test_dup_ok | bool)
+          - _test_real_ok | bool
+        fail_msg: "duplicate detected: {{ not (_test_dup_ok | bool) }}, defaults unique: {{ _test_real_ok }}"
+
+    - name: Assert 99 sweeps every master and worker, destroy before undefine
+      vars:
+        _sweep: >-
+          {{ ['destroy', 'undefine --nvram']
+             | product(sno_master_nodes | map(attribute='name') | list
+                       + sno_workers | map(attribute='name') | list)
+             | list }}
+      ansible.builtin.assert:
+        that:
+          - _sweep | length == 2 * (sno_master_nodes | length + sno_workers | length)
+          - _sweep[0] | list == ['destroy', 'master0']
+          - _sweep[-1] | list == ['undefine --nvram', sno_workers[-1].name]
+
+    # --- Bastion re-sync on a topology change (mirrors 01's bastion play) ---
+    # A bastion set up as SNO and re-used for compact: the lineinfile re-sync
+    # must turn helper_node.sh's SNO HAProxy config and hosts block into
+    # exactly what a fresh compact render would contain, and back again.
+    - name: Render helper_node.sh for both topologies
+      ansible.builtin.template:
+        src: templates/helper_node.sh.j2
+        dest: "/tmp/sno-validate/helper_node-{{ item }}.sh"
+        mode: "0644"
+      loop: [sno, compact]
+      vars:
+        sno_topology: "{{ item }}"
+
+    - name: Extract the HAProxy config and hosts block from each render
+      ansible.builtin.copy:
+        dest: "/tmp/sno-validate/{{ item.0 }}-{{ item.1 }}"
+        mode: "0644"
+        content: >-
+          {{ (lookup('ansible.builtin.file', '/tmp/sno-validate/helper_node-' ~ item.0 ~ '.sh')
+              | regex_search(_re[item.1], '\1', multiline=True) | first) ~ '\n' }}
+      loop: "{{ ['sno', 'compact'] | product(['haproxy.cfg', 'hosts']) | list }}"
+      vars:
+        _re:
+          haproxy.cfg: 'cat <<EOF > /etc/haproxy/haproxy.cfg\n((?:.*\n)*?)EOF'
+          hosts: 'cat <<EOF >> /etc/hosts\n((?:.*\n)*?)EOF'
+
+    - name: Start from the SNO bastion state
+      ansible.builtin.copy:
+        src: "/tmp/sno-validate/sno-{{ item }}"
+        dest: "/tmp/sno-validate/live-{{ item }}"
+        mode: "0644"
+      loop: [haproxy.cfg, hosts]
+
+    - name: Re-sync to each topology and compare with a fresh render
+      ansible.builtin.include_tasks: test/resync-bastion.yml
+      loop: [compact, sno]
+      loop_control:
+        loop_var: _test_topology
+
     - name: Show validation summary
       ansible.builtin.debug:
         msg: "All validation checks passed — {{ sno_cluster_name }}.{{ sno_base_domain }}"
