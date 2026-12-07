@@ -63,6 +63,52 @@
           "stable-4.22"), or set sno_check_cpu_level: false to skip this check.
       when: _sno_cpu_v3 is not skipped
 
+    - name: Assert the cluster topology is known
+      ansible.builtin.assert:
+        that:
+          - sno_topology in ['sno', 'compact']
+          - sno_master_nodes | length >= (3 if sno_topology == 'compact' else 1)
+        fail_msg: >-
+          sno_topology must be "sno" or "compact" (got "{{ sno_topology }}"),
+          and "compact" needs three entries in sno_master_nodes.
+
+    # Three identical RHCOS masters share most of their pages; KSM merging them
+    # is what makes 3 x 16 GB fit on a 64 GB host. Off on many distros by
+    # default (Fedora/RHEL leave it to ksmtuned, Ubuntu to nothing).
+    - name: Read the host KSM state (compact topology)
+      ansible.builtin.slurp:
+        src: /sys/kernel/mm/ksm/run
+      register: _sno_ksm_run
+      failed_when: false
+      when: sno_topology == 'compact'
+
+    - name: Enable KSM on the host (sno_enable_ksm)
+      ansible.builtin.shell:
+        cmd: echo 1 > /sys/kernel/mm/ksm/run
+      become: true
+      changed_when: true
+      when:
+        - sno_topology == 'compact'
+        - sno_enable_ksm | bool
+        - _sno_ksm_run.content is defined
+        - (_sno_ksm_run.content | b64decode | trim) != '1'
+
+    - name: Warn that KSM is off (compact topology)
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: KSM is {{ 'unavailable' if _sno_ksm_run.content is not defined
+          else 'off (/sys/kernel/mm/ksm/run = ' ~ (_sno_ksm_run.content | b64decode | trim) ~ ')' }}
+          on this host. The compact topology allocates
+          {{ (sno_effective_master_memory | int) * 3 + (sno_effective_bastion_memory | int) }} GB
+          to VMs and relies on KSM deduplicating the three RHCOS masters to fit
+          a 64 GB host; without it expect swapping and etcd timeouts during the
+          install. Enable it with `echo 1 | sudo tee /sys/kernel/mm/ksm/run`
+          (or ksm.service / ksmtuned to persist it), or set sno_enable_ksm: true.
+      when:
+        - sno_topology == 'compact'
+        - not (sno_enable_ksm | bool) or _sno_ksm_run.content is not defined
+        - _sno_ksm_run.content is not defined or (_sno_ksm_run.content | b64decode | trim) != '1'
+
     - name: Ensure policycoreutils-python-utils is installed (provides semanage)
       ansible.builtin.dnf:
         name: policycoreutils-python-utils
@@ -145,12 +191,28 @@
         - pool.tf
         - default_network.tf
         - "{{ sno_prefix }}_network.tf"
-        - "{{ sno_prefix }}_cluster_master0.tf"
 
-    - name: Remove SNO master domain from OpenTofu state if present (managed by 02-create-sno-cluster.yml)
+    # Every master file, not only the current topology's: one left over from
+    # a compact run would otherwise be applied here with the infrastructure.
+    - name: Find master manifests (managed by 02-create-sno-cluster.yml)
+      ansible.builtin.find:
+        paths: "{{ sno_tf_dir }}"
+        patterns: "{{ sno_prefix }}_cluster_master*.tf"
+      register: _sno_master_tf_files
+
+    - name: Remove master manifests before the infrastructure apply
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ _sno_master_tf_files.files }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+
+    - name: Remove master domains from OpenTofu state if present (managed by 02-create-sno-cluster.yml)
       ansible.builtin.command:
-        cmd: tofu state rm libvirt_domain.{{ sno_prefix }}_master0
+        cmd: tofu state rm libvirt_domain.{{ sno_prefix }}_{{ item }}
         chdir: "{{ sno_tf_dir }}"
+      loop: "{{ sno_master_nodes | map(attribute='name') | list }}"
       failed_when: false
       changed_when: false
 

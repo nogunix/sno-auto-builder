@@ -193,6 +193,41 @@ else
   rc=1
 fi
 
+# --- Compact topology, then back to SNO ---------------------------------------
+# 02 renders one master file per master and cleans up each domain; switching
+# back to "sno" must prune master1/master2 rather than apply them again.
+echo "==> compact: 02 with sno_topology=compact"
+if ansible-playbook -i "$REPO_ROOT/test/inventory" "${LIMIT_ARGS[@]}" \
+     "${OVERRIDES[@]}" -e sno_topology=compact "$REPO_ROOT/02-create-sno-cluster.yml" \
+     >"$WORKDIR/compact.log" 2>&1; then
+  for m in master0 master1 master2; do
+    if [ ! -f "$WORKDIR/work/sno01_cluster_${m}.tf" ]; then
+      echo "!! compact run did not render sno01_cluster_${m}.tf" >&2; rc=1
+    fi
+    if ! grep -q "destroy sno01_${m}\$" "$MOCK_LOG"; then
+      echo "!! compact run did not stop sno01_${m} before recreating it" >&2; rc=1
+    fi
+  done
+else
+  echo "!! 02 failed with sno_topology=compact — see $WORKDIR/compact.log" >&2
+  rc=1
+fi
+
+echo "==> compact -> sno: 02 prunes master1/master2"
+if ansible-playbook -i "$REPO_ROOT/test/inventory" "${LIMIT_ARGS[@]}" \
+     "${OVERRIDES[@]}" "$REPO_ROOT/02-create-sno-cluster.yml" \
+     >"$WORKDIR/back-to-sno.log" 2>&1; then
+  [ -f "$WORKDIR/work/sno01_cluster_master0.tf" ] || { echo "!! master0 file missing after the sno run" >&2; rc=1; }
+  for m in master1 master2; do
+    if [ -e "$WORKDIR/work/sno01_cluster_${m}.tf" ]; then
+      echo "!! sno01_cluster_${m}.tf survived the switch back to sno" >&2; rc=1
+    fi
+  done
+else
+  echo "!! 02 failed after switching back to sno — see $WORKDIR/back-to-sno.log" >&2
+  rc=1
+fi
+
 # --- Negative path: the tofu-output-missing gotcha ---------------------------
 # A missing output makes real tofu warn on *stdout* and exit 0, so the callers
 # validate the IPv4 shape rather than the exit code. Prove the assert catches it.

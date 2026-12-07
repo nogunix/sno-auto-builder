@@ -88,6 +88,14 @@ jobs:
       - name: tofu fmt
         run: tofu -chdir=/tmp/sno-rendered fmt -check -diff
 
+      # sno_topology: compact — three master domains plus two day-2 workers,
+      # rendered into their own directory by test-render.yml.
+      - name: tofu init / validate / fmt (compact topology)
+        run: |
+          tofu -chdir=/tmp/sno-rendered/compact init -backend=false
+          tofu -chdir=/tmp/sno-rendered/compact validate
+          tofu -chdir=/tmp/sno-rendered/compact fmt -check -diff
+
       - name: Upload coverage to Codecov
         if: always()
         uses: codecov/codecov-action@v5

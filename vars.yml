@@ -70,6 +70,70 @@ sno_api_vip: "192.168.10.100"
 sno_ingress_vip: "192.168.10.101"
 
 # ------------------------------------------------------------------------------
+# Cluster topology
+# ------------------------------------------------------------------------------
+# "sno"     — one master (default). Only master0 below is used, sized by
+#             sno_master_vcpu / sno_master_memory / sno_master_disk_size.
+# "compact" — three schedulable masters (controlPlane.replicas: 3,
+#             compute.replicas: 0). The bastion's HAProxy balances API,
+#             machine-config and ingress across all three, which is what
+#             platform "none" requires. Workers can be added later with
+#             06-add-worker.yml.
+#             Sized for a 64 GB / 8c16t host: 3 x (4 vCPU / 16 GB / 100 GB
+#             thin qcow2) + a 2 GB bastion = 14 vCPU / 50 GB. That is the
+#             Agent installer's control-plane floor, not the 8 vCPU / 120 GB
+#             it recommends, and it relies on KSM merging the identical RHCOS
+#             pages (01 checks /sys/kernel/mm/ksm/run, see sno_enable_ksm).
+sno_topology: "sno"
+sno_compact_master_vcpu: 4
+sno_compact_master_memory: 16
+sno_compact_master_disk_size: 100
+# Connected bastion in compact mode. A disconnected bastion keeps
+# sno_bastion_memory (the registry needs it).
+sno_compact_bastion_memory: 2
+# KSM (kernel same-page merging) deduplicates the identical RHCOS pages of
+# the three masters (25-40 % in practice). 01 warns when it is off; true lets
+# 01 switch it on (/sys/kernel/mm/ksm/run = 1, not persistent across reboots
+# — enable ksm.service / ksmtuned for that).
+sno_enable_ksm: false
+
+# Master nodes. "sno" uses the first entry, "compact" the first three.
+# mac  — the single NIC in layout "single" (master0 keeps sno_master_mac).
+# nics — layout "baremetal"; MACs must be unique across all VMs.
+# Optional per-node keys for layout "baremetal": disks, root_device_hints
+# (default sno_master_disks / sno_master_root_device_hints — the WWNs only
+# need to be unique within one VM, so sharing them is fine).
+sno_master_nodes:
+  - name: master0
+    ip: "{{ sno_master_ip }}"
+    mac: "{{ sno_master_mac }}"
+    nics: "{{ sno_master_nics }}"
+  - name: master1
+    ip: "192.168.10.11"
+    mac: "52:54:00:26:a1:30"
+    nics:
+      - {name: eno1, mac: "52:54:00:26:a1:30", network: sno}
+      - {name: eno2, mac: "52:54:00:26:a1:31", network: sno}
+      - {name: eno3, mac: "52:54:00:26:a1:32", network: storage}
+  - name: master2
+    ip: "192.168.10.12"
+    mac: "52:54:00:26:a1:40"
+    nics:
+      - {name: eno1, mac: "52:54:00:26:a1:40", network: sno}
+      - {name: eno2, mac: "52:54:00:26:a1:41", network: sno}
+      - {name: eno3, mac: "52:54:00:26:a1:42", network: storage}
+
+# Derived — do not edit. Everything that loops over masters uses these.
+sno_masters: "{{ sno_master_nodes[:3] if sno_topology == 'compact' else sno_master_nodes[:1] }}"
+sno_effective_master_vcpu: "{{ sno_compact_master_vcpu if sno_topology == 'compact' else sno_master_vcpu }}"
+sno_effective_master_memory: "{{ sno_compact_master_memory if sno_topology == 'compact' else sno_master_memory }}"
+sno_effective_master_disk_size: "{{ sno_compact_master_disk_size if sno_topology == 'compact' else sno_master_disk_size }}"
+sno_effective_bastion_memory: >-
+  {{ sno_compact_bastion_memory
+     if sno_topology == 'compact' and not (sno_disconnected | bool)
+     else sno_bastion_memory }}
+
+# ------------------------------------------------------------------------------
 # Bare-metal-like master layout
 # ------------------------------------------------------------------------------
 # "single"    — one NIC, one data disk (default; everything above applies).
@@ -121,8 +185,13 @@ sno_mgmt_vlan_bastion_ip: "192.168.120.2"
 sno_mgmt_vlan_master_ip: "192.168.120.10"
 sno_mgmt_vlan_worker_ip: "192.168.120.20"
 
-# Worker added day 2 by 06-add-worker.yml (oc adm node-image create, no
-# Machine API). Same NIC shape as the master.
+# Workers added day 2 by 06-add-worker.yml (oc adm node-image create, no
+# Machine API). Same NIC shape as the masters: in layout "single" one NIC
+# (the first `network: sno` entry of nics, named sno_interface), in layout
+# "baremetal" the bond plus the storage NIC.
+# sno_worker_* below describe the first worker and size every worker; add
+# more workers to sno_workers (each needs its own name, ip and MACs). 06
+# processes the whole list, and re-running it leaves existing workers alone.
 sno_worker_name: "worker0"
 sno_worker_ip: "192.168.10.20"
 sno_worker_vcpu: 4
@@ -132,12 +201,30 @@ sno_worker_nics:
   - {name: eno1, mac: "52:54:00:26:a1:20", network: sno}
   - {name: eno2, mac: "52:54:00:26:a1:21", network: sno}
   - {name: eno3, mac: "52:54:00:26:a1:22", network: storage}
+# One subdirectory per worker (nodes-config.yaml + node ISO).
 sno_worker_dir: "{{ sno_tf_dir }}/worker"
+sno_workers:
+  - name: "{{ sno_worker_name }}"
+    ip: "{{ sno_worker_ip }}"
+    nics: "{{ sno_worker_nics }}"
+    mgmt_vlan_ip: "{{ sno_mgmt_vlan_worker_ip }}"
+  # - name: worker1
+  #   ip: "192.168.10.21"
+  #   nics:
+  #     - {name: eno1, mac: "52:54:00:26:a1:50", network: sno}
+  #     - {name: eno2, mac: "52:54:00:26:a1:51", network: sno}
+  #     - {name: eno3, mac: "52:54:00:26:a1:52", network: storage}
+  #   mgmt_vlan_ip: "192.168.120.21"
 # Put the management VLAN into the worker's boot-time NMState (true) or leave
-# it to a NodeNetworkConfigurationPolicy later (false).
+# it to a NodeNetworkConfigurationPolicy later (false). Layout "baremetal" only.
 sno_worker_vlan_at_boot: true
 # Let the playbook approve CSRs until the node is Ready.
 sno_worker_approve_csrs: false
+# Add the workers to the bastion HAProxy's ingress (80/443) backends. The
+# default IngressController schedules routers on any node with the worker
+# role, so once a worker joins, a router can move there; health checks keep
+# a worker without a router out of rotation.
+sno_worker_haproxy_ingress: true
 
 # NTP sources handed to the node through agent-config.yaml. The bastion already
 # runs chrony and opens the ntp service in firewalld (helper_node.sh.j2); this

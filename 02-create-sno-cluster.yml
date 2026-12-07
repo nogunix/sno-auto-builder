@@ -1,5 +1,5 @@
 ---
-- name: SNO - cluster VM (1 master)
+- name: SNO - cluster VMs (1 master, or 3 with sno_topology compact)
   hosts: localhost
   gather_facts: false
   vars_files:
@@ -28,34 +28,100 @@
           openshift-install ({{ sno_installer_path }}):
           {{ 'ok' if installer_stat.stat.exists else 'MISSING' }}
 
-    - name: Generate master OpenTofu manifest
-      ansible.builtin.template:
-        src: templates/master.tf.j2
-        dest: "{{ sno_tf_dir }}/{{ sno_prefix }}_cluster_master0.tf"
-        mode: '0644'
+    - name: Assert the master list fits the topology
+      ansible.builtin.assert:
+        that:
+          - sno_topology in ['sno', 'compact']
+          - sno_masters | length == (3 if sno_topology == 'compact' else 1)
+          - sno_masters | map(attribute='name') | unique | list | length == sno_masters | length
+          - sno_masters | map(attribute='ip') | unique | list | length == sno_masters | length
+          - _sno_vm_macs | unique | list | length == _sno_vm_macs | length
+        fail_msg: >-
+          sno_topology must be "sno" or "compact", and sno_master_nodes needs
+          {{ 3 if sno_topology == 'compact' else 1 }} entries with unique
+          names, IPs and MACs (got {{ sno_masters | map(attribute='name') | list }},
+          MACs {{ _sno_vm_macs }}).
+      vars:
+        _sno_vm_macs: >-
+          {{ (sno_masters | map(attribute='nics') | flatten | map(attribute='mac') | list)
+             if sno_master_layout == 'baremetal'
+             else (sno_masters | map(attribute='mac') | list) }}
 
     - name: Assert rootDeviceHints carries a wwn for the baremetal boot-order XSLT
       ansible.builtin.assert:
         that:
-          - sno_master_root_device_hints is mapping
-          - sno_master_root_device_hints.wwn is defined
-          - sno_master_root_device_hints.wwn | string | length > 0
+          - _hints is mapping
+          - _hints.wwn is defined
+          - _hints.wwn | string | length > 0
         fail_msg: >-
-          sno_master_layout=baremetal requires sno_master_root_device_hints.wwn
-          so master-bootorder.xsl.j2 can match the libvirt disk by WWN.
+          sno_master_layout=baremetal requires a rootDeviceHints wwn for
+          {{ item.name }} (sno_master_root_device_hints.wwn, or
+          root_device_hints.wwn on the node) so master-bootorder.xsl.j2 can
+          match the libvirt disk by WWN.
+      vars:
+        _hints: "{{ item.root_device_hints | default(sno_master_root_device_hints) }}"
+      loop: "{{ sno_masters }}"
+      loop_control:
+        label: "{{ item.name }}"
       when: sno_master_layout == 'baremetal'
+
+    # A previous run may have had a different topology or layout. A master
+    # file left behind would be applied again below, so start from none.
+    - name: Find master manifests left by an earlier run
+      ansible.builtin.find:
+        paths: "{{ sno_tf_dir }}"
+        patterns:
+          - "{{ sno_prefix }}_cluster_master*.tf"
+          - "{{ sno_prefix }}_master*-bootorder.xsl"
+      register: _sno_old_master_files
+
+    - name: Remove master manifests that are no longer wanted
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: "{{ _sno_old_master_files.files | map(attribute='path') | difference(_sno_wanted) }}"
+      vars:
+        _sno_wanted: >-
+          {{ sno_masters
+             | map(attribute='name')
+             | map('regex_replace', '^', sno_tf_dir ~ '/' ~ sno_prefix ~ '_cluster_') | map('regex_replace', '$', '.tf')
+             | list
+             + (sno_masters
+                | map(attribute='name')
+                | map('regex_replace', '^', sno_tf_dir ~ '/' ~ sno_prefix ~ '_') | map('regex_replace', '$', '-bootorder.xsl')
+                | list
+                if sno_master_layout == 'baremetal' else []) }}
+
+    - name: Generate master OpenTofu manifests
+      ansible.builtin.template:
+        src: templates/master.tf.j2
+        dest: "{{ sno_tf_dir }}/{{ sno_prefix }}_cluster_{{ item.name }}.tf"
+        mode: '0644'
+      vars:
+        _sno_master: "{{ item }}"
+      loop: "{{ sno_masters }}"
+      loop_control:
+        label: "{{ item.name }}"
 
     - name: Generate the master boot-order XSLT (bare-metal-like layout)
       ansible.builtin.template:
         src: templates/master-bootorder.xsl.j2
-        dest: "{{ sno_tf_dir }}/{{ sno_prefix }}_master0-bootorder.xsl"
+        dest: "{{ sno_tf_dir }}/{{ sno_prefix }}_{{ item.name }}-bootorder.xsl"
         mode: '0644'
+      vars:
+        _sno_master: "{{ item }}"
+      loop: "{{ sno_masters }}"
+      loop_control:
+        label: "{{ item.name }}"
       when: sno_master_layout == 'baremetal'
 
-    - name: Remove SNO master domain from OpenTofu state if present (stale from prior run)
+    - name: Remove master domains from OpenTofu state if present (stale from prior run)
       ansible.builtin.command:
-        cmd: tofu state rm libvirt_domain.{{ sno_prefix }}_master0
+        cmd: tofu state rm libvirt_domain.{{ sno_prefix }}_{{ item.name }}
         chdir: "{{ sno_tf_dir }}"
+      loop: "{{ sno_masters }}"
+      loop_control:
+        label: "{{ item.name }}"
       failed_when: false
       changed_when: false
 
@@ -64,19 +130,25 @@
     # then fails with "domain 'sno01_master0' already exists". Re-running 02
     # against a live master (the documented way to recreate it) hit exactly
     # that. Fails harmlessly when the domain is absent or already shut off.
-    - name: Stop the SNO master domain if it is running
+    - name: Stop the master domains if they are running
       ansible.builtin.command:
-        cmd: virsh -c qemu:///system destroy {{ sno_prefix }}_master0
+        cmd: virsh -c qemu:///system destroy {{ sno_prefix }}_{{ item.name }}
+      loop: "{{ sno_masters }}"
+      loop_control:
+        label: "{{ item.name }}"
       failed_when: false
       changed_when: false
 
-    - name: Undefine SNO master domain from libvirt if it already exists
+    - name: Undefine the master domains from libvirt if they already exist
       ansible.builtin.command:
-        cmd: virsh -c qemu:///system undefine --nvram {{ sno_prefix }}_master0
+        cmd: virsh -c qemu:///system undefine --nvram {{ sno_prefix }}_{{ item.name }}
+      loop: "{{ sno_masters }}"
+      loop_control:
+        label: "{{ item.name }}"
       failed_when: false
       changed_when: false
 
-    - name: OpenTofu apply (create SNO master VM)
+    - name: OpenTofu apply (create the master VMs)
       ansible.builtin.command:
         cmd: tofu apply -auto-approve -input=false
         chdir: "{{ sno_tf_dir }}"
