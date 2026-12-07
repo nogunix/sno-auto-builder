@@ -197,7 +197,7 @@
     - name: Find master manifests (managed by 02-create-sno-cluster.yml)
       ansible.builtin.find:
         paths: "{{ sno_tf_dir }}"
-        patterns: "{{ sno_prefix }}_cluster_master*.tf"
+        patterns: "{{ sno_prefix }}_cluster_*.tf"
       register: _sno_master_tf_files
 
     - name: Remove master manifests before the infrastructure apply
@@ -325,6 +325,52 @@
           become: true
           changed_when: true
 
+    # Outside the helper_node.sh guard on purpose: helper_node.sh writes the
+    # master hosts entries and HAProxy backends only on first setup, so a
+    # bastion set up as SNO and re-used after switching sno_topology to
+    # compact (or back) would keep routing the VIPs to the old master set.
+    # On a fresh bastion these lines already match and nothing changes.
+    - name: Check that helper_node.sh has configured HAProxy
+      ansible.builtin.stat:
+        path: /etc/haproxy/haproxy.cfg
+      register: _sno_haproxy_cfg
+
+    - name: Keep the bastion's master hosts entries in step with sno_masters
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '\s{{ (item.name ~ "." ~ sno_cluster_name ~ "." ~ sno_base_domain) | regex_escape }}(\s|$)'
+        line: "{{ item.ip }} {{ item.name }}.{{ sno_cluster_name }}.{{ sno_base_domain }} {{ item.name }}"
+        state: "{{ 'present' if item in sno_masters else 'absent' }}"
+      loop: "{{ sno_master_nodes }}"
+      loop_control:
+        label: "{{ item.name }}"
+      become: true
+      when: _sno_haproxy_cfg.stat.exists
+      notify: Restart dnsmasq
+
+    # Same server lines helper_node.sh.j2 writes, byte for byte.
+    - name: Keep the bastion's HAProxy master backends in step with sno_masters
+      ansible.builtin.lineinfile:
+        path: /etc/haproxy/haproxy.cfg
+        insertafter: '^listen {{ item.0.listen }}$'
+        regexp: '^\s+server {{ item.1.name | regex_escape }} .*:{{ item.0.port }} '
+        line: >-
+          {{ '  server ' ~ item.1.name ~ ' ' ~ item.1.name ~ '.' ~ sno_cluster_name ~ '.' ~ sno_base_domain
+             ~ ':' ~ item.0.port ~ ' ' ~ item.0.opts }}
+        state: "{{ 'present' if item.1 in sno_masters else 'absent' }}"
+      loop: "{{ _sno_haproxy_listens | product(sno_master_nodes) | list }}"
+      loop_control:
+        label: "{{ item.1.name }}:{{ item.0.port }}"
+      vars:
+        _sno_haproxy_listens:
+          - {listen: api-server-6443, port: '6443', opts: 'weight 1 verify none check check-ssl inter 10s fall 2 rise 3'}
+          - {listen: machine-config-server-22623, port: '22623', opts: 'check inter 1s'}
+          - {listen: ingress-router-443, port: '443', opts: 'check inter 1s'}
+          - {listen: ingress-router-80, port: '80', opts: 'check inter 1s'}
+      become: true
+      when: _sno_haproxy_cfg.stat.exists
+      notify: Reload haproxy
+
     # Outside the helper_node.sh guard above on purpose: the registry has to
     # come up on a re-run too, where the bastion is already configured.
     - name: Run the mirror registry on the bastion
@@ -342,6 +388,18 @@
         - sno_mirror_registry_type == 'omr'
 
   handlers:
+    - name: Restart dnsmasq
+      ansible.builtin.systemd_service:
+        name: dnsmasq
+        state: restarted
+      become: true
+
+    - name: Reload haproxy
+      ansible.builtin.systemd_service:
+        name: haproxy
+        state: reloaded
+      become: true
+
     # Notified by tasks/mirror-registry.yml when the certificate or the Quadlet
     # unit changes. It lives here rather than in the tasks file because only a
     # play can declare handlers.

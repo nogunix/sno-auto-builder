@@ -165,14 +165,30 @@
         label: "{{ item.name }}"
       register: _sno_nodes_config
 
-    # Per worker, so changing one worker's config does not rebuild the others.
-    - name: Remove stale node ISOs
-      ansible.builtin.file:
-        path: "{{ sno_worker_dir }}/{{ item.item.name }}/node.x86_64.iso"
-        state: absent
-      loop: "{{ _sno_nodes_config.results | selectattr('changed') | list }}"
+    # An ISO is reused only if it was built from the nodes-config.yaml that is
+    # there now. Comparing against a copy taken at build time, rather than
+    # trusting this run's "changed", also catches a config that changed in
+    # an earlier run that failed before its ISO was rebuilt. Per worker, so
+    # changing one worker's config does not rebuild the others.
+    - name: Read the config each node ISO was built from
+      ansible.builtin.stat:
+        path: "{{ sno_worker_dir }}/{{ item.name }}/node.x86_64.iso.nodes-config.yaml"
+        checksum_algorithm: sha1   # what the template result reports
+      loop: "{{ sno_workers }}"
       loop_control:
-        label: "{{ item.item.name }}"
+        label: "{{ item.name }}"
+      register: _sno_iso_config
+
+    - name: Remove node ISOs built from a different config
+      ansible.builtin.file:
+        path: "{{ sno_worker_dir }}/{{ item.0.item.name }}/node.x86_64.iso"
+        state: absent
+      loop: "{{ _sno_nodes_config.results | zip(_sno_iso_config.results) | list }}"
+      loop_control:
+        label: "{{ item.0.item.name }}"
+      when: >-
+        not item.1.stat.exists
+        or item.1.stat.checksum != (item.0.checksum | default(''))
 
     - name: Create the node ISOs (oc adm node-image create)
       ansible.builtin.command:
@@ -186,6 +202,15 @@
       loop_control:
         label: "{{ item.name }}"
       register: _sno_node_image
+
+    - name: Record the config each node ISO was built from
+      ansible.builtin.copy:
+        src: "{{ sno_worker_dir }}/{{ item.name }}/nodes-config.yaml"
+        dest: "{{ sno_worker_dir }}/{{ item.name }}/node.x86_64.iso.nodes-config.yaml"
+        mode: '0644'
+      loop: "{{ sno_workers }}"
+      loop_control:
+        label: "{{ item.name }}"
 
 - name: SNO add worker - VM
   hosts: localhost

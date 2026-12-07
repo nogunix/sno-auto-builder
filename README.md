@@ -440,8 +440,9 @@ compact cluster instead — three schedulable masters (`controlPlane.replicas: 3
 `compute.replicas: 0`) — and `06-add-worker.yml` grows it into a multi-node
 cluster with dedicated workers once it is steady.
 
-A five-node day-0 install (3 masters + 2 workers) would allocate ~66 GB and
-pull images on all five nodes at once, which on a 64 GB host means swapping and
+A five-node day-0 install (3 masters + 2 workers) would allocate 66–74 GB
+(8–12 GB workers; 74 GB with the default `sno_worker_memory: 12`) and pull
+images on all five nodes at once, which on a 64 GB host means swapping and
 etcd timeouts. Starting compact and adding workers later avoids both.
 
 | VM | vCPU | RAM | Disk |

@@ -89,7 +89,11 @@ if [[ "$TOPOLOGY" == "compact" ]]; then
     MASTER_COUNT=3
     MASTER_MEM=$(_var sno_compact_master_memory)
     MASTER_DISK=$(_var sno_compact_master_disk_size)
-    [[ "$(_var sno_disconnected)" == "true" ]] || BASTION_MEM=$(_var sno_compact_bastion_memory)
+    # YAML/Ansible accept True, yes, on, ... as true.
+    case "$(_var sno_disconnected | tr '[:upper:]' '[:lower:]')" in
+        true|yes|on|1) ;;
+        *) BASTION_MEM=$(_var sno_compact_bastion_memory) ;;
+    esac
 fi
 
 VIRSH="virsh -c qemu:///system"

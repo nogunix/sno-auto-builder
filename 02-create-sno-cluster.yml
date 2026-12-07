@@ -71,8 +71,8 @@
       ansible.builtin.find:
         paths: "{{ sno_tf_dir }}"
         patterns:
-          - "{{ sno_prefix }}_cluster_master*.tf"
-          - "{{ sno_prefix }}_master*-bootorder.xsl"
+          - "{{ sno_prefix }}_cluster_*.tf"
+          - "{{ sno_prefix }}_*-bootorder.xsl"
       register: _sno_old_master_files
 
     - name: Remove master manifests that are no longer wanted

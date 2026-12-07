@@ -376,13 +376,22 @@
       vars:
         _sno_worker: "{{ item }}"
 
-    - name: Render install-config, agent-config and helper_node.sh (compact)
+    # Separate, with no_log: install-config embeds the pull secret.
+    - name: Render install-config.yaml (compact)
+      ansible.builtin.template:
+        src: templates/install-config.yaml.j2
+        dest: /tmp/sno-rendered/compact/install-config.yaml
+        mode: "0600"
+      no_log: true
+      vars:
+        sno_topology: compact
+
+    - name: Render agent-config and helper_node.sh (compact)
       ansible.builtin.template:
         src: "templates/{{ item.src }}"
         dest: "/tmp/sno-rendered/compact/{{ item.dest }}"
         mode: "0644"
       loop:
-        - {src: install-config.yaml.j2, dest: install-config.yaml}
         - {src: agent-config.yaml.j2, dest: agent-config.yaml}
         - {src: helper_node.sh.j2, dest: helper_node.sh}
       vars:
