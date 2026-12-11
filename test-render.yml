@@ -337,6 +337,7 @@
         fail_msg: "LVMS manifests are wrong: {{ _sub.spec }} / {{ _lvm.spec }}"
 
     - name: Assert SeaweedFS Service exposes gRPC ports for weed shell
+      no_log: true
       vars:
         _s3_docs: "{{ lookup('ansible.builtin.file', '/tmp/sno-rendered/rhoai-s3.yaml') | ansible.builtin.from_yaml_all | list }}"
         _s3_svc: "{{ (_s3_docs | selectattr('kind', 'equalto', 'Service') | list)[0] }}"
