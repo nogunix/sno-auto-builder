@@ -69,7 +69,9 @@ spec:
           ports:
             - {name: s3, containerPort: 8333}
             - {name: master, containerPort: 9333}
+            - {name: master-grpc, containerPort: 19333}
             - {name: filer, containerPort: 8888}
+            - {name: filer-grpc, containerPort: 18888}
           readinessProbe:
             tcpSocket:
               port: 8333
@@ -107,7 +109,9 @@ spec:
   ports:
     - {name: s3, port: 8333, targetPort: 8333}
     - {name: master, port: 9333, targetPort: 9333}
+    - {name: master-grpc, port: 19333, targetPort: 19333}
     - {name: filer, port: 8888, targetPort: 8888}
+    - {name: filer-grpc, port: 18888, targetPort: 18888}
 ---
 # S3 API from outside the cluster (e.g. uploading a model from the host).
 # Inside the cluster use http://seaweedfs.{{ sno_rhoai_s3_namespace }}.svc:8333.
