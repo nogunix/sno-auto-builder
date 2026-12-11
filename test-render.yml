@@ -336,6 +336,17 @@
           - _lvm.spec.storage.deviceClasses[0].deviceSelector.paths == ['/dev/disk/by-id/wwn-' ~ sno_master_lvms_disk_wwn]
         fail_msg: "LVMS manifests are wrong: {{ _sub.spec }} / {{ _lvm.spec }}"
 
+    - name: Assert SeaweedFS Service exposes gRPC ports for weed shell
+      vars:
+        _s3_docs: "{{ lookup('ansible.builtin.file', '/tmp/sno-rendered/rhoai-s3.yaml') | ansible.builtin.from_yaml_all | list }}"
+        _s3_svc: "{{ (_s3_docs | selectattr('kind', 'equalto', 'Service') | list)[0] }}"
+        _s3_ports: "{{ _s3_svc.spec.ports | map(attribute='port') | list }}"
+      ansible.builtin.assert:
+        that:
+          - 19333 in _s3_ports
+          - 18888 in _s3_ports
+        fail_msg: "SeaweedFS Service is missing gRPC ports required by weed shell: {{ _s3_ports }}"
+
     # --- Compact topology (sno_topology: compact) ---
     # A directory of its own so `tofu validate` can check the three master
     # domains and a day-2 worker together with the infrastructure they
