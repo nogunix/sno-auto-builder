@@ -584,3 +584,8 @@ sno_aws_repo_dir: "sno-auto-builder"
 # bootstrap only; run them yourself over SSH. 02 takes 40+ minutes.
 #   e.g. ["01-infra-bastion.yml", "02-create-sno-cluster.yml", "03-expose-console.yml"]
 sno_aws_run_playbooks: []
+# Extra vars for those runs on the instance, passed as one JSON -e. Needed
+# because `-e` given to 00 itself stays on the workstation — the instance
+# reads only its copy of vars.yml. e.g.
+#   -e '{"sno_aws_run_extra_vars": {"sno_topology": "compact"}}'
+sno_aws_run_extra_vars: {}

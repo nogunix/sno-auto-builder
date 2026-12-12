@@ -1,7 +1,7 @@
 # AWS (ブランク環境) での実機検証メモ
 
 - 対象: `00-aws-host.yml` / `99-aws-destroy-host.yml` による AWS 上のラボホスト構築と、その上での既存フロー (01 → 02 → 03) の完走
-- 実施日: 2026-12-12
+- 実施日: 2026-12-12 (compact / disconnected は 2026-12-13)
 - 環境: RHDP の AWS Blank Open Environment (何も作られていないアカウント)、リージョン ap-northeast-1、`m8i.4xlarge` (16 vCPU / 64 GiB、ネスト仮想化有効)、gp3 300 GB。ワークステーションは macOS (Apple Silicon)、OpenTofu 1.13.11、AWS provider 6.75.0
 - 版: OCP **5.0.4** (`sno_cluster_version: stable`)、ホスト OS CentOS Stream 10 (AMI `CentOS Stream 10 x86_64 20261207`)
 - ブランチ: `feat/aws-host` (main から分岐)
@@ -23,8 +23,8 @@
 | 03 (コンソール公開) | 実機確認 | 9 秒 | — |
 | ワークステーションからの到達性 (EIP 経由、SG は自分の /32 のみ) | 実機確認 | console 443 → 200、oauth → 403 (ルートパスの正常応答)、80 → 302、API 6443 `/version` → v1.36.6、`oc get nodes,clusterversion` OK | `/etc/hosts` を書かずに `curl --resolve` / `oc --server=https://<EIP>:6443 --tls-server-name=api...` で確認 |
 | `00` の再実行 (冪等性) | 実機確認 | 成功。変化はリポジトリの再転送と kubeconfig 取得のみ | `tofu init` は毎回 changed になる (01 と同じ判定方法) |
-| compact (3 マスター) on AWS | 【未実施】 | — | 検証時点で main に compact が未マージだったため対象外。r8i.4xlarge (128 GiB) を想定 |
-| disconnected on AWS | 【未実施】 | — | ルートボリュームの拡張 (`sno_aws_root_volume_size`) が必要になる見込み |
+| compact (3 マスター) on AWS | 実機確認 (2026-12-13) | r8i.4xlarge (16 vCPU / 128 GiB)、gp3 500 GB。01 4 分 12 秒、02 38 分 46 秒 (bootstrap 22.1 分、install-complete 16.6 分、リトライなし)、03 11 秒。3 マスターすべて Ready、ClusterVersion 5.0.4 Available、劣化した ClusterOperator なし。ワークステーションから console 200、`oc get nodes` で 3 台 Ready | `sno_aws_run_extra_vars: {"sno_topology": "compact"}` で指定 (§2)。KSM は無効 (run=0) のままでホストのメモリ使用は 52 GiB / 123 GiB。128 GiB 機なら KSM は不要 |
+| disconnected on AWS | 実機確認 (2026-12-13) | compact と同じインスタンスで `99-destroy-all.yml` 後に実行。OCP 5.0.1 (`sno_cluster_version` = `sno_mirror_max_version`)。01 18 分 26 秒 (うちリリースのミラー 14.0 分)、02 38 分 15 秒 (bootstrap 10.5 分、install-complete 27.6 分、リトライなし)、03 9 秒。ClusterVersion 5.0.1 Available、ワークステーションから console 200 | `sno_aws_run_extra_vars: {"sno_disconnected": true, "sno_cluster_version": "5.0.1", "sno_bastion_disk_size": 120}`。ノードから `https://quay.io/v2/` は到達不可 (isolated ネットワーク、`<forward>` なし)、`registries.conf` はミラーを参照、既定 ClusterCatalog 3 つは `Unavailable`、OperatorHub の既定ソース無効、Samples は `Removed`。ホストのディスク使用はミラー込みで 66 GB なので、500 GB は余裕がある (300 GB でも足りる) |
 
 ---
 
@@ -41,6 +41,14 @@ curl -sk --resolve console-openshift-console.apps.ocp4.example.com:443:<EIP> htt
 oc --kubeconfig ~/sno-aws/kubeconfig --server=https://<EIP>:6443 --tls-server-name=api.ocp4.example.com get nodes
 
 ansible-playbook 99-aws-destroy-host.yml
+
+# compact / disconnected: インスタンス上の 01-03 に渡す変数は sno_aws_run_extra_vars で
+# (コマンドラインの -e はワークステーション側の 00 にしか効かない)
+ansible-playbook 00-aws-host.yml \
+  -e sno_pull_secret_path=$HOME/openshift-pull-secret/pull-secret.txt \
+  -e sno_aws_instance_type=r8i.4xlarge -e sno_aws_root_volume_size=500 \
+  -e '{"sno_aws_run_playbooks": ["01-infra-bastion.yml", "02-create-sno-cluster.yml", "03-expose-console.yml"],
+       "sno_aws_run_extra_vars": {"sno_topology": "compact"}}'
 ```
 
 ---
@@ -76,6 +84,8 @@ ansible-playbook 99-aws-destroy-host.yml
 | 02 | 44 分 15 秒 |
 | 03 | 9 秒 |
 | `99-aws-destroy-host.yml` | 1 分未満 |
+| compact (r8i.4xlarge): 01 / 02 / 03 | 4 分 12 秒 / 38 分 46 秒 / 11 秒 |
+| disconnected SNO (r8i.4xlarge): 01 / 02 / 03 | 18 分 26 秒 (ミラー 14.0 分) / 38 分 15 秒 / 9 秒 |
 
 ---
 
