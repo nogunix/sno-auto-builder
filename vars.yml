@@ -243,6 +243,12 @@ sno_installer_path: "{{ sno_tf_dir }}/openshift-install"
 # Where 01-infra-bastion.yml fetches the installer tarball from. Override to
 # point at an internal mirror (or, in test/mock-run.sh, a local file:// copy).
 sno_installer_url: "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/{{ sno_cluster_version }}/openshift-install-linux.tar.gz"
+# `openshift-install agent create image` execs `oc` (to pull the base ISO out
+# of the release payload) and fails with `exec: "oc": executable file not
+# found in $PATH` without it. 01 fetches the matching client next to the
+# installer and puts sno_tf_dir first on PATH for that step, so the host needs
+# no oc of its own.
+sno_client_url: "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/{{ sno_cluster_version }}/openshift-client-linux.tar.gz"
 sno_manifests_dir: "{{ sno_tf_dir }}/generated/{{ sno_cluster_name }}"
 
 # How many extra times 02 re-runs `agent wait-for install-complete` when it
@@ -523,3 +529,58 @@ sno_mcp_toolsets:
 # built by this repo has the ingress CA in its kubeconfig CA bundle. Set true
 # only if you hit "x509: certificate signed by unknown authority".
 sno_mcp_insecure_tls: false
+
+# ==============================================================================
+# AWS host — used only by 00-aws-host.yml / 99-aws-destroy-host.yml
+# ==============================================================================
+# Runs the whole lab on one EC2 instance with nested virtualization, so 01-99
+# run there unchanged (that instance *is* the libvirt host). These two
+# playbooks run on your workstation and need `tofu` plus AWS credentials in
+# the usual places (AWS_PROFILE / AWS_ACCESS_KEY_ID / ~/.aws). A blank account
+# is enough: the VPC, subnet, internet gateway and security group are created.
+#
+# OpenTofu state, the generated SSH key and the rendered host.tf live here, on
+# the workstation. Deleting it before 99-aws-destroy-host.yml orphans the
+# (billed) instance.
+sno_aws_dir: "{{ lookup('env', 'HOME') }}/sno-aws"
+# Named profile from ~/.aws/credentials or ~/.aws/config. Written into the
+# generated host.tf, so 99-aws-destroy-host.yml uses the same account as the
+# apply did. Empty = the standard credential chain (AWS_PROFILE, env keys, …).
+sno_aws_profile: ""
+sno_aws_name: "{{ sno_prefix }}-lab-host"
+# [CHANGE] sno_aws_region
+sno_aws_region: "ap-northeast-1"
+# Must support nested virtualization (C8i/M8i/R8i and their flex variants;
+# since 2026-06 also C7i/M7i/R7i and others). 4xlarge = 16 vCPU / 64 GiB fits
+# SNO (24 GB of VMs). sno_topology: compact allocates ~52 GB and relies on
+# KSM to fit 64 GB (01 warns, or enables it with sno_enable_ksm); r8i.4xlarge
+# (128 GiB) runs it without depending on KSM.
+# Billed per hour while running — 99-aws-destroy-host.yml stops it.
+sno_aws_instance_type: "m8i.4xlarge"
+# The libvirt pool (thin qcow2: master 120 GB + bastion + ISO) lives on the
+# root volume. Raise this for sno_disconnected (mirror cache + registry).
+sno_aws_root_volume_size: 300
+# Host OS. Empty = newest official CentOS Stream 10 AMI (03-expose-console.yml
+# needs a RedHat-family host). Not 9: its ansible-core is 2.14, and the
+# collections in requirements.yml need >= 2.16 (00 asserts this). 10 needs an
+# x86-64-v3 CPU, which every nested-virtualization capable type has. The login
+# user follows the image.
+sno_aws_ami_id: ""
+sno_aws_ami_owner: "125523088429"
+sno_aws_ami_name: "CentOS Stream 10 x86_64*"
+sno_aws_ssh_user: "ec2-user"
+# Must not overlap sno_mgmt_network / sno_network (the libvirt networks on
+# the instance).
+sno_aws_vpc_cidr: "10.42.0.0/16"
+sno_aws_subnet_cidr: "10.42.0.0/24"
+# Who may reach SSH and 80/443/6443. Empty = this workstation's current public
+# IPv4 (/32), looked up from checkip.amazonaws.com at apply time.
+sno_aws_allowed_cidrs: []
+sno_aws_tags: {}
+# Where the repository is copied on the instance (relative to the login
+# user's home).
+sno_aws_repo_dir: "sno-auto-builder"
+# Playbooks 00 runs on the instance after bootstrapping it, in order. Empty =
+# bootstrap only; run them yourself over SSH. 02 takes 40+ minutes.
+#   e.g. ["01-infra-bastion.yml", "02-create-sno-cluster.yml", "03-expose-console.yml"]
+sno_aws_run_playbooks: []

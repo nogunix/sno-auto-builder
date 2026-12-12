@@ -30,6 +30,11 @@ ansible-playbook 07-openshift-ai.yml
 
 # Tear everything down
 ansible-playbook 99-destroy-all.yml
+
+# Optional, from a workstation: build the lab host itself on AWS, run 01-99
+# there, and delete it again
+ansible-playbook 00-aws-host.yml
+ansible-playbook 99-aws-destroy-host.yml
 ```
 
 `04-deploy-mcp-server.yml` is tagged so its stages can run on their own:
@@ -147,10 +152,12 @@ The console check passes `curl --resolve …:443:<host IP>` deliberately, even t
 
 | Playbook | Runs on | What it does |
 |---|---|---|
+| `00-aws-host.yml` | workstation → EC2 instance | Optional. Renders `aws-host.tf.j2` into `sno_aws_dir` and applies it (VPC, subnet, IGW, SG limited to `sno_aws_allowed_cidrs`, key pair, nested-virt EC2, EIP), bootstraps the instance as a libvirt host (EPEL, OpenTofu repo, libvirt, firewalld, `libvirt` group), copies the repo + pull secret over, and optionally runs `sno_aws_run_playbooks` there. Writes `ssh_config`, `hosts-entries.txt` (EIP) and, after `02`, fetches the kubeconfig |
 | `01-infra-bastion.yml` | localhost → bastion → localhost | Renders OpenTofu templates, calls `tofu apply` to create pool/networks/bastion VM, SSHes into bastion to install helper services (dnsmasq, squid, HAProxy, NFS, chrony), then generates the Agent ISO on **localhost** via `openshift-install agent create image` (built in `sno_manifests_dir`, then copied to `sno_tf_dir`). When `sno_disconnected` is true it also stands up a mirror registry on the bastion and fills it with `oc-mirror` — see "Disconnected task files" below |
 | `02-create-sno-cluster.yml` | localhost | Renders `master.tf.j2` once per master (1, or 3 with `sno_topology: compact`), calls `tofu apply` to create the master VMs which boot from the Agent ISO |
 | `03-expose-console.yml` | localhost | Installs nginx on the host, configures **SNI-based stream proxy** (multiple clusters share ports 443/6443 via `ssl_preread`) plus a **Host-header HTTP proxy** for port 80, opens ports 80/443/6443 in firewalld, adds the console `/etc/hosts` block on this host, writes `hosts-entries.txt` for fallback, and sets up **dnsmasq wildcard DNS** (`*.apps` → host LAN IP) so LAN clients only need a one-line resolver config. Each cluster registers a backend JSON in `/etc/nginx/stream.d/backends.d/` |
 | `04-deploy-mcp-server.yml` | localhost | Creates a read-only `mcp-metrics` ServiceAccount plus a long-lived token on the cluster, injects that token into a copy of the cluster kubeconfig, renders the pod manifest, adds the monitoring-route `/etc/hosts` block, and runs `openshift-mcp-server` under podman on the host |
+| `99-aws-destroy-host.yml` | workstation | Optional. `tofu destroy` in `sno_aws_dir`, then deletes that directory only if `tofu state list` is empty |
 | `99-destroy-all.yml` | localhost | Removes the MCP pod/secret, `tofu destroy`, manual `virsh destroy`/`undefine` fallbacks for every master and worker name, removes `sno_base_dir`, cleans up this cluster's nginx backend (rebuilds the stream and HTTP configs if other clusters remain, otherwise tears nginx down), removes per-cluster dnsmasq DNS config, and all three `/etc/hosts` entries |
 
 ### Template rendering flow
@@ -170,6 +177,7 @@ All files in `templates/` are Jinja2 templates, rendered at runtime by the playb
 - `dnsmasq-sno.conf.j2` → `/etc/dnsmasq.d/sno-<cluster>.<domain>.conf` — per-cluster wildcard DNS for `*.apps` and `api`/`api-int` (rendered by `03`)
 - `openshift-mcp-server-pod.yaml.j2` → `sno_mcp_dir/openshift-mcp-server-pod.yaml` — podman kube manifest, two documents (ConfigMap holding the server's `config.toml`, then the Pod) (rendered by `04`)
 - `imageset-config.yaml.j2` → `sno_mirror_dir/imageset-config.yaml` — oc-mirror v2 `ImageSetConfiguration` (rendered by `01` only when `sno_disconnected`)
+- `aws-host.tf.j2` → `sno_aws_dir/host.tf` on the **workstation** — the AWS lab host (rendered by `00-aws-host.yml`, validated by CI as its own root module under `/tmp/sno-rendered/aws`)
 - `mirror-registry.container.j2` → `/etc/containers/systemd/sno-mirror-registry.container` on the **bastion** — Quadlet unit for the mirror registry (rendered by `01` only when `sno_disconnected`)
 
 ### Disconnected task files
@@ -202,6 +210,9 @@ Host (libvirt)
 ```
 
 ### Key design decisions
+
+- **AWS support replaces the host, not the libvirt layer.** EC2 cannot boot the agent ISO, so instead of a second set of cloud-native templates, `00-aws-host.yml` creates one nested-virtualization EC2 instance and 01–99 run *on it* as `localhost`, unchanged. That keeps one install path to maintain; the AWS-specific code is only `00`, `99-aws-destroy-host.yml` and `aws-host.tf.j2`. Consequences worth knowing: (1) in `00`'s second play, `vars.yml` paths derived from `lookup('env', 'HOME')` resolve to the *workstation's* home (lookups run on the controller), so `00` rebases them onto the instance's home — keep that if you add paths; (2) the repo goes over as an uncompressed tarball (macOS ships openrsync, which `synchronize` cannot rely on), re-extracted by handler only when its checksum changes; (3) `03`'s `hosts-entries.txt` lists the instance's private IP, so `00` writes its own with the Elastic IP; (4) the security group defaults to the workstation's `/32` from checkip — never `0.0.0.0/0`; (5) `aws_instance` ignores `ami` changes so a newer AMI never replaces a host carrying a cluster; (6) the provider floor `>= 6.33.0` is where `cpu_options.nested_virtualization` appeared. (7) the host is CentOS Stream 10, not 9 — EL9's ansible-core 2.14 is below the collections' `requires_ansible >= 2.16`, and `00` asserts the version; (8) the libvirt daemons are started as **sockets**, including `virtproxyd.socket`: the dmacvicar provider dials `/var/run/libvirt/libvirt-sock`, which only virtproxyd provides, and dnf leaves it enabled-but-stopped (virsh works regardless, so `00` asserts the socket itself); (9) `xorriso` supplies the `mkisofs` the provider execs for the bastion's cloud-init ISO; (10) qemu gets a traverse-only (`x`) ACL on the login user's 0700 home so it can reach `~/sno-lab/pool`; (11) `sno_aws_run_playbooks` runs as one shell that stops at the first failure — a task loop does not; (12) `00` asserts the pull secret has `quay.io` and `registry.redhat.io` auths before anything is billed (01 cannot: the mocked runs use a placeholder). All of these were found on a live run — see `VERIFICATION-NOTES-AWS.md`.
+- **01 fetches `oc` next to `openshift-install`.** `openshift-install agent create image` execs `oc image extract`; a host without `oc` on PATH fails with `exec: "oc": executable file not found`. 01 extracts `oc` from `sno_client_url` (same release directory as the installer) into `sno_tf_dir` and prepends that directory to PATH for the ISO step only. `test/mock-run.sh` serves a stub client tarball for it.
 
 - **OpenTofu state is split**: infra (pool, networks, bastion) is managed by `01-infra-bastion.yml`; the master VM is managed by `02-create-sno-cluster.yml`. Playbook `01` explicitly removes `libvirt_domain.sno_prefix_master0` from state before applying, so re-running `01` never touches the master. **Re-run safety:** `01` is safe to re-run — it leaves a running master untouched (and the bastion setup is idempotency-guarded). Re-running `02` re-renders `master.tf` and re-applies the master VM, so only re-run it when you intend to recreate/reconfigure the master. It `virsh destroy`s a running master before undefining it: `undefine` alone leaves a running domain alive as a transient one and the apply fails with `domain ... already exists`.
 - **Bastion IP comes from an OpenTofu output, not `virsh`**: the bastion's management NIC is DHCP, and `bastion.tf.j2` exposes the lease as the `bastion_ip` output (`wait_for_lease = true` guarantees it is populated at apply time). `01`, `02` and `test/test-console.sh` all read it with `tofu output -raw bastion_ip`. There is **no** `sno_bastion_ip` variable in `vars.yml` — it is a runtime fact only.
@@ -281,6 +292,7 @@ The bastion's management IP is deliberately **absent** from `vars.yml` — see t
   - **Syntax check**: `ansible-playbook --syntax-check` on all 4 playbooks, across 6 distros (Fedora 43/44, CentOS Stream 9/10, Ubuntu 24.04/26.04) using container jobs
   - **Template render + tofu validate**: renders all Jinja2 templates with default vars, then runs `tofu init -backend=false`, `tofu validate` and `tofu fmt -check -diff` on the generated `.tf` files (uses `opentofu/setup-opentofu@v1` with `tofu_wrapper: false`). Templates must therefore render *already formatted* — run `tofu fmt` on `/tmp/sno-rendered` and port any change back into the `.j2` source.
   - Test playbook is `test-render.yml` (repo root); minimal inventory for syntax check is `test/inventory`
+  - The AWS manifest (`/tmp/sno-rendered/aws/host.tf`) gets its own `tofu init`/`validate`/`fmt` step — validate needs no AWS credentials
 - **OCP version check** (`.github/workflows/ocp-version-check.yml`): runs weekly (Monday 00:00 UTC), fetches `stable`, `stable-5.0` and `stable-4.22`, verifies download URLs for `oc`/`openshift-install` in each plus `oc-mirror` at `sno_oc_mirror_version` (read from `vars.yml`), re-runs `ansible-lint`, and opens a GitHub issue (or adds a comment to an existing one) if anything fails
 
 ## OpenShift AI (07-openshift-ai.yml)

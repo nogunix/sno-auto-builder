@@ -89,7 +89,13 @@ echo '{"auths":{"fake.example.com":{"auth":"ZmFrZTpmYWtl"}}}' \
 # Lets get_url and unarchive run for real instead of being stubbed out.
 tar -czf "$WORKDIR/dist/openshift-install-linux.tar.gz" \
   -C "$REPO_ROOT/test/mock-bin" openshift-install
-echo "==> built fake installer tarball"
+# 01 also fetches oc for the agent ISO step; the mocked installer never runs
+# it, so a no-op stub is enough.
+mkdir -p "$WORKDIR/dist/client"
+printf '#!/bin/sh\nexit 0\n' > "$WORKDIR/dist/client/oc"
+chmod +x "$WORKDIR/dist/client/oc"
+tar -czf "$WORKDIR/dist/openshift-client-linux.tar.gz" -C "$WORKDIR/dist/client" oc
+echo "==> built fake installer and client tarballs"
 
 # --- Bastion stand-in --------------------------------------------------------
 # The bastion plays connect over SSH to whatever `tofu output -raw bastion_ip`
@@ -173,6 +179,7 @@ OVERRIDES=(
   -e "sno_tf_dir=$WORKDIR/work"
   -e "sno_pool_dir=$WORKDIR/pool"
   -e "sno_installer_url=file://$WORKDIR/dist/openshift-install-linux.tar.gz"
+  -e "sno_client_url=file://$WORKDIR/dist/openshift-client-linux.tar.gz"
 )
 
 rc=0

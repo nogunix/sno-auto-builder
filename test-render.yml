@@ -536,3 +536,55 @@
       loop: "{{ _ci_workers }}"
       loop_control:
         label: "{{ item.name }}"
+
+    # --- AWS lab host (00-aws-host.yml) ---
+    # Its own directory: the AWS provider must not share a `tofu init` with
+    # the libvirt manifests, and CI validates it as a separate root module.
+    - name: Create the AWS output directory
+      ansible.builtin.file:
+        path: /tmp/sno-rendered/aws
+        state: directory
+        mode: "0755"
+
+    - name: Render host.tf (AWS, AMI looked up)
+      ansible.builtin.template:
+        src: templates/aws-host.tf.j2
+        dest: /tmp/sno-rendered/aws/host.tf
+        mode: "0644"
+      vars:
+        _sno_aws_ssh_pubkey: "{{ _sno_ssh_pubkey }}"
+        _sno_aws_allowed_cidrs: ["198.51.100.7/32", "203.0.113.0/24"]
+        sno_aws_tags: {Owner: "ci", "cost-center": "lab"}
+
+    - name: Render host.tf (AWS, pinned AMI) for comparison
+      ansible.builtin.template:
+        src: templates/aws-host.tf.j2
+        dest: /tmp/sno-rendered/aws-host-pinned-ami.tf.txt
+        mode: "0644"
+      vars:
+        _sno_aws_ssh_pubkey: "{{ _sno_ssh_pubkey }}"
+        _sno_aws_allowed_cidrs: ["198.51.100.7/32"]
+        sno_aws_ami_id: ami-0123456789abcdef0
+        sno_aws_profile: ci-profile
+
+    - name: Assert the AWS host manifest enables nested virtualization and stays closed
+      vars:
+        _tf: "{{ lookup('ansible.builtin.file', '/tmp/sno-rendered/aws/host.tf') }}"
+        _pinned: "{{ lookup('ansible.builtin.file', '/tmp/sno-rendered/aws-host-pinned-ami.tf.txt') }}"
+        # Every ingress rule's CIDR list, wherever 0.0.0.0/0 would sit in it.
+        # The egress rule and the default route legitimately use 0.0.0.0/0
+        # and are not in a for_each list, so they are not collected here.
+        _ingress_cidrs: "{{ _tf | regex_findall('for_each = toset\\((\\[[^\\]]*\\])\\)') | map('from_json') | flatten }}"
+      ansible.builtin.assert:
+        that:
+          - _tf is search('nested_virtualization = "enabled"')
+          - _tf is search('http_tokens = "required"')
+          - "'0.0.0.0/0' not in _ingress_cidrs"
+          - _ingress_cidrs | length == 4 * 2
+          - _tf | regex_findall('resource "aws_vpc_security_group_ingress_rule"') | length == 4
+          - _tf is search('data "aws_ami" "host"')
+          - _pinned is not search('data "aws_ami"')
+          - _pinned is search('ami_id = "ami-0123456789abcdef0"')
+          - _pinned is search('profile = "ci-profile"')
+          - _tf is not search('profile =')
+        fail_msg: "templates/aws-host.tf.j2 rendered unexpectedly"

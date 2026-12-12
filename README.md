@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![GitHub last commit](https://img.shields.io/github/last-commit/nogunix/sno-auto-builder)
 
-**Full OpenShift on a Linux mini PC — not CRC.**
+**Full OpenShift on a Linux mini PC — or on a blank AWS account — not CRC.**
 Deploy a production-like SNO cluster with proxy/air-gap testing and proper DNS — in two `ansible-playbook` commands.
 
 ### Quick Start
@@ -19,6 +19,8 @@ ansible-playbook 01-infra-bastion.yml           # bastion + Agent ISO       (~5 
 ansible-playbook 02-create-sno-cluster.yml      # boot SNO, wait for ready  (~90 min)
 ```
 
+> **No Linux box with KVM?** `ansible-playbook 00-aws-host.yml` builds one on AWS (a nested-virtualization EC2 instance) and the same playbooks run there — see [Running on AWS](#running-on-aws-blank-account).
+
 > **Need a pull secret?** Free Red Hat Developer account → [console.redhat.com/openshift/install/pull-secret](https://console.redhat.com/openshift/install/pull-secret)
 
 ### Why not CRC (OpenShift Local)?
@@ -28,7 +30,7 @@ ansible-playbook 02-create-sno-cluster.yml      # boot SNO, wait for ready  (~90
 | Cluster | Stripped-down, some operators disabled | **Full OCP** |
 | Proxy / air-gap testing | No | **Yes** (squid included) |
 | Network | Host-only | Bastion + DNS + HAProxy |
-| Target | Laptop (macOS/Win/Linux) | Mini PC / server (Linux + KVM) |
+| Target | Laptop (macOS/Win/Linux) | Mini PC / server (Linux + KVM), or one EC2 instance |
 
 ---
 
@@ -47,7 +49,9 @@ Ansible drives the whole flow; **OpenTofu** provisions the libvirt objects (pool
 
 ## Host Requirements
 
-Runs comfortably on a Linux mini PC or spare workstation:
+Runs comfortably on a Linux mini PC or spare workstation (on AWS, the default
+`m8i.4xlarge` with a 300 GB root volume covers all of this — see
+[Running on AWS](#running-on-aws-blank-account)):
 
 | Resource | Minimum | Notes |
 |---|---|---|
@@ -91,7 +95,7 @@ for a 64 GB / 8c16t host with KSM enabled.
 ### Fedora
 
 ```bash
-sudo dnf install -y ansible-core opentofu sshpass
+sudo dnf install -y ansible-core opentofu sshpass xorriso
 ```
 
 > Not packaged on your release? Use the official installer:
@@ -106,7 +110,7 @@ sudo dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.
 # OpenTofu is not in the RHEL/CentOS repos — use the official installer
 curl -fsSL https://get.opentofu.org/install-opentofu.sh -o install-opentofu.sh
 chmod +x install-opentofu.sh && ./install-opentofu.sh --install-method rpm
-sudo dnf install -y ansible-core sshpass
+sudo dnf install -y ansible-core sshpass xorriso
 ```
 
 ### Ubuntu 22.04+
@@ -115,9 +119,11 @@ sudo dnf install -y ansible-core sshpass
 # OpenTofu official installer (adds the deb repo and installs tofu)
 curl -fsSL https://get.opentofu.org/install-opentofu.sh -o install-opentofu.sh
 chmod +x install-opentofu.sh && ./install-opentofu.sh --install-method deb
-sudo apt-get install -y ansible-core sshpass
+sudo apt-get install -y ansible-core sshpass genisoimage
 ```
 
+> The libvirt provider runs `mkisofs` to build the bastion's cloud-init disk; without it 01's `tofu apply` fails with `exec: "mkisofs": executable file not found`. On Fedora / EL, `xorriso` provides it (so does `genisoimage`); on Ubuntu only `genisoimage` does — Debian's `xorriso` ships `xorrisofs` but no `mkisofs`.
+>
 > The playbooks pin the `dmacvicar/libvirt` provider to **0.8.3**, which `tofu init` fetches automatically from `registry.opentofu.org`. The pin is deliberate: 0.9.x is a plugin-framework rewrite with an incompatible resource schema, so it is not a drop-in upgrade.
 >
 > Migrating a lab that was previously built with Terraform? Its state records the provider under `registry.terraform.io`, which `tofu init` will not install. Either rebuild it (`99-destroy-all.yml`, the clean path) or rewrite the address:
@@ -136,6 +142,10 @@ sudo apt-get install -y ansible-core sshpass
 for drv in qemu interface network nodedev nwfilter secret storage; do
   sudo systemctl enable --now virt${drv}d.service
 done
+# The OpenTofu libvirt provider dials /var/run/libvirt/libvirt-sock, which
+# only virtproxyd provides. Installed-but-never-started is common on a fresh
+# EL10 host and makes 01's `tofu apply` fail with "no such file or directory".
+sudo systemctl enable --now virtproxyd.socket
 
 # Ubuntu
 # sudo systemctl enable --now libvirtd
@@ -418,6 +428,83 @@ anything the state no longer knows about, removal of `sno_base_dir`, the
 nginx console config (rebuilt for any clusters that remain), and the `/etc/hosts` entries the playbooks added. The
 manual sweep matters because a lost or partial state file would otherwise
 leave orphaned domains and networks behind.
+
+## Running on AWS (blank account)
+
+No suitable physical host? `00-aws-host.yml` builds one on AWS: a single EC2
+instance with **nested virtualization**, in a VPC of its own, and then runs the
+normal playbooks *on that instance*. The libvirt layout (bastion VM, master VM,
+NAT networks) is exactly the same — the EC2 instance simply takes the place of
+your Fedora/RHEL box, so 01–99 are shared unchanged.
+
+```
+workstation ──(tofu, AWS API)──▶ VPC / subnet / IGW / SG / EC2 (m8i, nested KVM) / EIP
+            ──(ssh, Ansible)───▶ EC2: libvirt + 01-infra-bastion.yml → 02 → 03 …
+```
+
+Requirements on the workstation (Linux or macOS): `ansible-core`, `tofu`, AWS
+credentials, and the pull secret. Settings live under "AWS host" at the end of
+`vars.yml` (`sno_aws_region`, `sno_aws_instance_type`, …).
+
+**Credentials.** Keep the access key in a named profile rather than in the
+environment or in `vars.yml` (which `00` copies to the instance):
+
+```bash
+aws configure --profile my-lab     # or write ~/.aws/credentials by hand
+```
+
+and set `sno_aws_profile: my-lab`. It is written into the provider block of
+the generated `host.tf`, so `00` and `99-aws-destroy-host.yml` always talk to
+the same account. Left empty, the standard chain applies (`AWS_PROFILE`,
+`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, `aws-vault exec … --`, SSO).
+Only the workstation needs credentials — the instance gets none.
+
+```bash
+ansible-galaxy collection install -r requirements.yml
+
+# Create the instance and bootstrap it as a libvirt host (~3 min)
+ansible-playbook 00-aws-host.yml
+
+# Either install from the instance …
+ssh -F ~/sno-aws/ssh_config sno01-lab-host
+cd ~/sno-auto-builder
+ansible-playbook 01-infra-bastion.yml 02-create-sno-cluster.yml 03-expose-console.yml
+
+# … or let 00 drive it unattended
+ansible-playbook 00-aws-host.yml \
+  -e '{"sno_aws_run_playbooks": ["01-infra-bastion.yml", "02-create-sno-cluster.yml", "03-expose-console.yml"]}'
+
+# Delete every AWS resource (the cluster goes with the instance)
+ansible-playbook 99-aws-destroy-host.yml
+```
+
+- **Instance type.** Nested virtualization works on C8i/M8i/R8i (and since
+  2026-06 on C7i/M7i/R7i and others); it must also be switched on per
+  instance, which the manifest does (`cpu_options { nested_virtualization =
+  "enabled" }`). The default `m8i.4xlarge` (16 vCPU / 64 GiB) fits SNO with room
+  to spare. For `sno_topology: compact` use `r8i.4xlarge` (128 GiB) — on
+  64 GiB it depends on KSM, as on a physical host. `00` fails early if
+  `/dev/kvm` is missing.
+- **Host OS is CentOS Stream 10.** CentOS Stream 9's ansible-core (2.14) is
+  older than the collections in `requirements.yml` accept (2.16+); `00`
+  asserts the version if you point `sno_aws_ami_id` at another image.
+- **Measured** (ap-northeast-1, `m8i.4xlarge`, OCP 5.0.4): `00` 2 min 49 s,
+  `01` ~5 min, `02` 44 min (bootstrap 12, install-complete 32), `03` 9 s —
+  see [VERIFICATION-NOTES-AWS.md](VERIFICATION-NOTES-AWS.md).
+- **Cost.** The instance, its 300 GB gp3 root volume and the Elastic IP bill
+  while they exist. Run `99-aws-destroy-host.yml` when you are done.
+- **Access is limited to your own IP.** The security group allows 22, 80, 443
+  and 6443 only from `sno_aws_allowed_cidrs` — by default this workstation's
+  current public address. Re-run `00` after your address changes.
+- **Console / `oc` from the workstation.** After `03`, add
+  `~/sno-aws/hosts-entries.txt` (Elastic IP → console/oauth/api names) to
+  `/etc/hosts`. Re-running `00` after `02` fetches the kubeconfig to
+  `~/sno-aws/kubeconfig`; the API is reached through `03`'s nginx on 6443.
+- **The instance's copy of the repo is overwritten by each `00` run** from
+  the workstation's copy — edit `vars.yml` on the workstation. If it contains
+  vault-encrypted values, pass the vault password on the instance as usual.
+- **Do not delete `~/sno-aws` by hand**: it holds the OpenTofu state. `99-aws-destroy-host.yml`
+  removes it only after the state is verifiably empty.
 
 ## Scaling Up
 

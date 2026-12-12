@@ -1,0 +1,102 @@
+---
+# Optional: delete everything 00-aws-host.yml created on AWS.
+#
+# Runs on your workstation. Terminating the instance takes the libvirt VMs,
+# the cluster and every file under sno_base_dir with it, so there is no need
+# to run 99-destroy-all.yml on the instance first.
+
+- name: AWS - destroy the lab host
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars.yml
+
+  tasks:
+    - name: Check for the OpenTofu manifest
+      ansible.builtin.stat:
+        path: "{{ sno_aws_dir }}/host.tf"
+      register: _sno_aws_tf
+
+    - name: Check for the OpenTofu state
+      ansible.builtin.stat:
+        path: "{{ sno_aws_dir }}/terraform.tfstate"
+      register: _sno_aws_tfstate
+
+    # The state, not the manifest, is the record of what exists. A missing
+    # host.tf next to a non-empty state must not read as "already torn down":
+    # the instance would keep running, and billing.
+    - name: Read the resource list from the state
+      ansible.builtin.set_fact:
+        _sno_aws_state_resources: >-
+          {{ (lookup('ansible.builtin.file', sno_aws_dir ~ '/terraform.tfstate') | from_json).resources | default([]) }}
+      no_log: true
+      when: _sno_aws_tfstate.stat.exists
+
+    - name: Assert the manifest is present while the state still holds resources
+      ansible.builtin.assert:
+        that:
+          - _sno_aws_tf.stat.exists
+        fail_msg: >-
+          {{ sno_aws_dir }}/terraform.tfstate still records
+          {{ _sno_aws_state_resources | length }} resource(s), but host.tf is
+          gone, so tofu cannot destroy them. Re-render it without applying
+          anything new — restore it from a backup, or re-run 00-aws-host.yml
+          with the same vars (it re-renders host.tf and the apply is a no-op
+          for unchanged settings) — then run this playbook again. Nothing was
+          deleted.
+      when:
+        - _sno_aws_tfstate.stat.exists
+        - _sno_aws_state_resources | length > 0
+
+    - name: Stop when there is nothing to destroy
+      ansible.builtin.meta: end_play
+      when: not _sno_aws_tf.stat.exists
+
+    # The manifest from the last apply is reused as-is rather than re-rendered:
+    # destroy only needs the provider block, and re-rendering would need the
+    # SSH key and the allowed-address lookup for no benefit.
+    - name: OpenTofu init
+      ansible.builtin.command:
+        cmd: tofu init -input=false
+        chdir: "{{ sno_aws_dir }}"
+      changed_when: false
+
+    - name: OpenTofu destroy
+      ansible.builtin.command:
+        cmd: tofu destroy -auto-approve -input=false
+        chdir: "{{ sno_aws_dir }}"
+      register: _sno_aws_destroy
+      changed_when: "'Resources: 0 destroyed' not in _sno_aws_destroy.stdout"
+
+    # The state is the only record of what was created; drop the directory
+    # only once it is provably empty, or a partial destroy would orphan a
+    # billed instance with nothing left to find it by but its tags.
+    - name: List what is left in the OpenTofu state
+      ansible.builtin.command:
+        cmd: tofu state list
+        chdir: "{{ sno_aws_dir }}"
+      register: _sno_aws_state
+      changed_when: false
+
+    - name: Assert the OpenTofu state is empty
+      ansible.builtin.assert:
+        that:
+          - _sno_aws_state.stdout | trim | length == 0
+        fail_msg: >-
+          Resources are still in the state after destroy:
+          {{ _sno_aws_state.stdout_lines }}. {{ sno_aws_dir }} was kept; fix
+          the cause and re-run.
+
+    - name: Remove the AWS working directory
+      ansible.builtin.file:
+        path: "{{ sno_aws_dir }}"
+        state: absent
+
+    - name: Remind about this workstation's /etc/hosts
+      ansible.builtin.debug:
+        msg: >-
+          AWS resources are gone. If you added hosts-entries.txt to
+          /etc/hosts, remove the {{ sno_cluster_name }}.{{ sno_base_domain }}
+          lines by hand — this playbook does not edit the workstation's
+          /etc/hosts.
