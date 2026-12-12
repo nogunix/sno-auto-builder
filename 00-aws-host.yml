@@ -115,12 +115,18 @@
         dest: "{{ sno_aws_dir }}/host.tf"
         mode: "0644"
 
+    # Retried: the provider zip and its checksums come from GitHub release
+    # assets, and a single "connection reset by peer" there failed whole runs
+    # several times during verification, before anything was created.
     - name: OpenTofu init
       ansible.builtin.command:
         cmd: tofu init -input=false
         chdir: "{{ sno_aws_dir }}"
       register: _sno_aws_init
       changed_when: "'has been successfully initialized' in _sno_aws_init.stdout"
+      retries: 3
+      delay: 15
+      until: _sno_aws_init.rc == 0
 
     - name: OpenTofu apply (VPC, security group, instance, Elastic IP)
       ansible.builtin.command:
@@ -499,7 +505,8 @@
           for pb in {{ sno_aws_run_playbooks | map('quote') | join(' ') }}; do
             log="$HOME/sno-aws-logs/$(basename "$pb" .yml).log"
             echo "=== $pb (log: $log)"
-            ansible-playbook "$pb" -e sno_pull_secret_path={{ _sno_aws_remote_pull_secret | quote }} 2>&1 \
+            ansible-playbook "$pb" -e sno_pull_secret_path={{ _sno_aws_remote_pull_secret | quote }} \
+              -e {{ sno_aws_run_extra_vars | to_json | quote }} 2>&1 \
               | tee "$log" | tail -n 40 || { echo "=== $pb failed; stopping"; exit 1; }
           done
         chdir: "{{ _sno_aws_repo }}"
@@ -554,6 +561,10 @@
           - "Instance {{ sno_aws_instance_id }} ({{ sno_aws_instance_type }}) at {{ sno_aws_public_ip }} — billed while it runs."
           - "SSH:      ssh -F {{ sno_aws_dir }}/ssh_config {{ sno_aws_name }}"
           - "Install:  cd ~/{{ sno_aws_repo_dir }} && ansible-playbook 01-infra-bastion.yml 02-create-sno-cluster.yml 03-expose-console.yml"
+          - >-
+            {{ 'Note:     -e given to 00 does not reach the instance; use sno_aws_run_extra_vars or edit vars.yml'
+               if sno_aws_run_extra_vars | length == 0 else
+               'Extra vars for the instance runs: ' ~ (sno_aws_run_extra_vars | to_json) }}
           - "Console:  after 03, add {{ sno_aws_dir }}/hosts-entries.txt to this workstation's /etc/hosts"
           - >-
             {{ ('oc:       KUBECONFIG=' ~ sno_aws_dir ~ '/kubeconfig oc get nodes')

@@ -474,6 +474,12 @@ ansible-playbook 01-infra-bastion.yml 02-create-sno-cluster.yml 03-expose-consol
 ansible-playbook 00-aws-host.yml \
   -e '{"sno_aws_run_playbooks": ["01-infra-bastion.yml", "02-create-sno-cluster.yml", "03-expose-console.yml"]}'
 
+# Overrides for those runs go in sno_aws_run_extra_vars — a plain -e given to
+# 00 stays on the workstation, and the instance reads only its vars.yml copy
+ansible-playbook 00-aws-host.yml -e sno_aws_instance_type=r8i.4xlarge \
+  -e '{"sno_aws_run_playbooks": ["01-infra-bastion.yml", "02-create-sno-cluster.yml"],
+       "sno_aws_run_extra_vars": {"sno_topology": "compact"}}'
+
 # Delete every AWS resource (the cluster goes with the instance)
 ansible-playbook 99-aws-destroy-host.yml
 ```
@@ -489,8 +495,14 @@ ansible-playbook 99-aws-destroy-host.yml
   older than the collections in `requirements.yml` accept (2.16+); `00`
   asserts the version if you point `sno_aws_ami_id` at another image.
 - **Measured** (ap-northeast-1, `m8i.4xlarge`, OCP 5.0.4): `00` 2 min 49 s,
-  `01` ~5 min, `02` 44 min (bootstrap 12, install-complete 32), `03` 9 s —
+  `01` ~5 min, `02` 44 min (bootstrap 12, install-complete 32), `03` 9 s.
+  On `r8i.4xlarge`, compact took 39 min in `02` (KSM not needed on 128 GiB),
+  and a disconnected 5.0.1 SNO took 18 min in `01` (14 of them mirroring) and
+  38 min in `02`, using 66 GB of disk —
   see [VERIFICATION-NOTES-AWS.md](VERIFICATION-NOTES-AWS.md).
+- **Disconnected on AWS.** Pass `sno_disconnected`, `sno_cluster_version`
+  (equal to `sno_mirror_max_version`) and a larger `sno_bastion_disk_size`
+  through `sno_aws_run_extra_vars`; the default 300 GB root volume is enough.
 - **Cost.** The instance, its 300 GB gp3 root volume and the Elastic IP bill
   while they exist. Run `99-aws-destroy-host.yml` when you are done.
 - **Access is limited to your own IP.** The security group allows 22, 80, 443
