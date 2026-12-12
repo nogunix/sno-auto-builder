@@ -1,8 +1,17 @@
 #!/usr/bin/env bash
-# Mock `virsh` for test/mock-run.sh. Both call sites in the playbooks are
-# best-effort cleanups wrapped in failed_when:false, so "domain not found" is
-# the realistic answer on a clean host.
+# Mock `virsh` for test/mock-run.sh. Every call site in the playbooks is a
+# best-effort probe or cleanup wrapped in failed_when:false, so "domain not
+# found" is the realistic answer on a clean host. Domains named in
+# MOCK_VIRSH_DOMAINS (space-separated) exist instead: dominfo, destroy and
+# undefine succeed for them.
 set -u
 echo "[mock-virsh] $*" >> "${MOCK_LOG:-/dev/null}"
-echo "error: failed to get domain '${*: -1}'" >&2
+dom="${*: -1}"
+for d in ${MOCK_VIRSH_DOMAINS:-}; do
+  if [ "$d" = "$dom" ]; then
+    echo "Name:           $dom"
+    exit 0
+  fi
+done
+echo "error: failed to get domain '$dom'" >&2
 exit 1
