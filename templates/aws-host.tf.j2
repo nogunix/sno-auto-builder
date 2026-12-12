@@ -1,0 +1,196 @@
+# Rendered by 00-aws-host.yml — do not edit by hand.
+#
+# One EC2 instance with nested virtualization, in its own VPC, so the
+# libvirt-based playbooks (01-99) run on it unchanged. Everything here lives
+# in a blank account: nothing pre-existing is looked up except the AMI and
+# the availability zones that offer the instance type.
+
+terraform {
+  required_version = ">= 1.6.0"
+  required_providers {
+    # cpu_options.nested_virtualization first appears in 6.33.0.
+    aws = {
+      source  = "hashicorp/aws"
+      version = ">= 6.33.0, < 7.0.0"
+    }
+  }
+}
+
+provider "aws" {
+  region = "{{ sno_aws_region }}"
+{% if sno_aws_profile %}
+
+  # sno_aws_profile — kept in the manifest so destroy uses the same account.
+  profile = "{{ sno_aws_profile }}"
+{% endif %}
+
+  # sno_aws_tags goes through jsondecode so arbitrary keys cannot break
+  # `tofu fmt` alignment (CI checks the rendered file is already formatted).
+  default_tags {
+    tags = merge(
+      jsondecode({{ (sno_aws_tags | to_json) | to_json }}),
+      {
+        Name      = "{{ sno_aws_name }}"
+        ManagedBy = "sno-auto-builder"
+      },
+    )
+  }
+}
+
+# Only zones that actually offer the instance type: nested virtualization is
+# limited to newer Intel families, which are not in every zone of a region.
+data "aws_ec2_instance_type_offerings" "host" {
+  location_type = "availability-zone"
+
+  filter {
+    name   = "instance-type"
+    values = ["{{ sno_aws_instance_type }}"]
+  }
+}
+
+{% if not sno_aws_ami_id %}
+data "aws_ami" "host" {
+  most_recent = true
+  owners      = ["{{ sno_aws_ami_owner }}"]
+
+  filter {
+    name   = "name"
+    values = ["{{ sno_aws_ami_name }}"]
+  }
+
+  filter {
+    name   = "architecture"
+    values = ["x86_64"]
+  }
+}
+
+{% endif %}
+locals {
+  az     = try(sort(data.aws_ec2_instance_type_offerings.host.locations)[0], null)
+  ami_id = {{ ('"' ~ sno_aws_ami_id ~ '"') if sno_aws_ami_id else 'data.aws_ami.host.id' }}
+}
+
+resource "aws_vpc" "lab" {
+  cidr_block           = "{{ sno_aws_vpc_cidr }}"
+  enable_dns_support   = true
+  enable_dns_hostnames = true
+}
+
+resource "aws_internet_gateway" "lab" {
+  vpc_id = aws_vpc.lab.id
+}
+
+resource "aws_subnet" "lab" {
+  vpc_id                  = aws_vpc.lab.id
+  cidr_block              = "{{ sno_aws_subnet_cidr }}"
+  availability_zone       = local.az
+  map_public_ip_on_launch = false
+
+  lifecycle {
+    precondition {
+      condition     = local.az != null
+      error_message = "No availability zone in {{ sno_aws_region }} offers {{ sno_aws_instance_type }}. Pick another sno_aws_region or a nested-virtualization capable sno_aws_instance_type."
+    }
+  }
+}
+
+resource "aws_route_table" "lab" {
+  vpc_id = aws_vpc.lab.id
+
+  route {
+    cidr_block = "0.0.0.0/0"
+    gateway_id = aws_internet_gateway.lab.id
+  }
+}
+
+resource "aws_route_table_association" "lab" {
+  subnet_id      = aws_subnet.lab.id
+  route_table_id = aws_route_table.lab.id
+}
+
+# SSH for Ansible, plus the three ports 03-expose-console.yml proxies with
+# nginx. Restricted to sno_aws_allowed_cidrs (default: the controller's own
+# public address) — the console and API are never open to the internet.
+resource "aws_security_group" "host" {
+  name        = "{{ sno_aws_name }}"
+  description = "sno-auto-builder lab host"
+  vpc_id      = aws_vpc.lab.id
+}
+
+{% for port in [22, 80, 443, 6443] %}
+resource "aws_vpc_security_group_ingress_rule" "tcp_{{ port }}" {
+  for_each = toset({{ _sno_aws_allowed_cidrs | to_json }})
+
+  security_group_id = aws_security_group.host.id
+  cidr_ipv4         = each.value
+  ip_protocol       = "tcp"
+  from_port         = {{ port }}
+  to_port           = {{ port }}
+}
+
+{% endfor %}
+resource "aws_vpc_security_group_egress_rule" "all" {
+  security_group_id = aws_security_group.host.id
+  cidr_ipv4         = "0.0.0.0/0"
+  ip_protocol       = "-1"
+}
+
+resource "aws_key_pair" "host" {
+  key_name   = "{{ sno_aws_name }}"
+  public_key = "{{ _sno_aws_ssh_pubkey }}"
+}
+
+resource "aws_instance" "host" {
+  ami                    = local.ami_id
+  instance_type          = "{{ sno_aws_instance_type }}"
+  subnet_id              = aws_subnet.lab.id
+  vpc_security_group_ids = [aws_security_group.host.id]
+  key_name               = aws_key_pair.host.key_name
+
+  # Off by default even on a supported type; without it there is no /dev/kvm
+  # and libvirt falls back to TCG, which cannot boot RHCOS in useful time.
+  cpu_options {
+    nested_virtualization = "enabled"
+  }
+
+  metadata_options {
+    http_tokens = "required"
+  }
+
+  root_block_device {
+    volume_type           = "gp3"
+    volume_size           = {{ sno_aws_root_volume_size }}
+    encrypted             = true
+    delete_on_termination = true
+  }
+
+  lifecycle {
+    # A newer AMI must not replace a host that carries a running cluster.
+    ignore_changes = [ami]
+  }
+}
+
+# A stable address: the /etc/hosts lines handed to the user point at it, and
+# they would go stale on every stop/start with an auto-assigned public IP.
+resource "aws_eip" "host" {
+  domain   = "vpc"
+  instance = aws_instance.host.id
+
+  depends_on = [aws_internet_gateway.lab]
+}
+
+output "host_public_ip" {
+  value = aws_eip.host.public_ip
+}
+
+output "host_private_ip" {
+  value = aws_instance.host.private_ip
+}
+
+output "host_instance_id" {
+  value = aws_instance.host.id
+}
+
+output "host_availability_zone" {
+  value = local.az
+}

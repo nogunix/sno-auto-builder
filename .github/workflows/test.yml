@@ -45,7 +45,7 @@ jobs:
 
       - name: Run syntax check
         run: |
-          for pb in 01-infra-bastion.yml 02-create-sno-cluster.yml 03-expose-console.yml 99-destroy-all.yml; do
+          for pb in 00-aws-host.yml 01-infra-bastion.yml 02-create-sno-cluster.yml 03-expose-console.yml 99-destroy-all.yml 99-aws-destroy-host.yml; do
             ansible-playbook --syntax-check -i test/inventory "$pb"
           done
 
@@ -87,6 +87,14 @@ jobs:
 
       - name: tofu fmt
         run: tofu -chdir=/tmp/sno-rendered fmt -check -diff
+
+      # 00-aws-host.yml's manifest, a root module of its own (AWS provider).
+      # validate needs no credentials; only plan/apply would.
+      - name: tofu init / validate / fmt (AWS lab host)
+        run: |
+          tofu -chdir=/tmp/sno-rendered/aws init -backend=false
+          tofu -chdir=/tmp/sno-rendered/aws validate
+          tofu -chdir=/tmp/sno-rendered/aws fmt -check -diff
 
       - name: Upload coverage to Codecov
         if: always()

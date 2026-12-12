@@ -1,0 +1,543 @@
+---
+# Optional: build the lab *host* on AWS, then run the usual playbooks on it.
+#
+# Runs on your workstation (Linux or macOS). It creates one EC2 instance with
+# nested virtualization in a fresh VPC (templates/aws-host.tf.j2), turns it
+# into the libvirt host that 01-99 expect, copies this repository and the pull
+# secret over, and optionally runs sno_aws_run_playbooks there. The libvirt
+# playbooks themselves are not changed: on the instance they run exactly as
+# they do on a physical host, as `localhost`.
+#
+# Needs: tofu, AWS credentials (sno_aws_profile, or the standard chain:
+# AWS_PROFILE / AWS_ACCESS_KEY_ID / ~/.aws), and the pull secret at
+# sno_pull_secret_path. Tear down with
+# 99-aws-destroy-host.yml.
+
+- name: AWS - lab host instance
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars.yml
+
+  tasks:
+    - name: Check OpenTofu is installed on this workstation
+      ansible.builtin.command:
+        cmd: tofu version
+      changed_when: false
+
+    - name: Check the pull secret exists
+      ansible.builtin.stat:
+        path: "{{ sno_pull_secret_path }}"
+      register: _sno_aws_pull_secret
+
+    - name: Assert the pull secret exists
+      ansible.builtin.assert:
+        that:
+          - _sno_aws_pull_secret.stat.exists
+        fail_msg: >-
+          No pull secret at {{ sno_pull_secret_path }}. Download it from
+          https://console.redhat.com/openshift/install/pull-secret first — it
+          is copied to the instance.
+
+    # Catches a placeholder before anything is billed: on the first live run
+    # the default path held CI's fake secret ({"auths": {"fake.example.com":
+    # …}}), and that only surfaced 14 minutes into 01 as `unauthorized` from
+    # quay.io during `agent create image`. 01 itself cannot check this — the
+    # mocked runs use exactly such a placeholder.
+    - name: Assert the pull secret can pull the release payload
+      vars:
+        _auths: "{{ (lookup('ansible.builtin.file', sno_pull_secret_path) | from_json).auths | default({}) }}"
+      ansible.builtin.assert:
+        that:
+          - "'quay.io' in _auths"
+          - "'registry.redhat.io' in _auths"
+        fail_msg: >-
+          {{ sno_pull_secret_path }} has auths for {{ _auths.keys() | list }}
+          but not both quay.io and registry.redhat.io, so the release payload
+          cannot be pulled. Is it a test placeholder? Download the real one
+          from https://console.redhat.com/openshift/install/pull-secret (or
+          pass -e sno_pull_secret_path=...).
+
+    - name: Create the AWS working directory
+      ansible.builtin.file:
+        path: "{{ sno_aws_dir }}"
+        state: directory
+        mode: "0700"
+
+    # A key of its own rather than ~/.ssh/id_*: it is registered as an EC2 key
+    # pair and deleted with the instance.
+    - name: Generate the SSH key for the instance
+      ansible.builtin.command:
+        cmd: ssh-keygen -q -t ed25519 -N "" -C "{{ sno_aws_name }}" -f "{{ sno_aws_dir }}/id_ed25519"
+        creates: "{{ sno_aws_dir }}/id_ed25519"
+
+    - name: Read the SSH public key
+      ansible.builtin.slurp:
+        src: "{{ sno_aws_dir }}/id_ed25519.pub"
+      register: _sno_aws_pubkey_raw
+
+    # Never 0.0.0.0/0 by default: port 22 and the console/API proxy would be
+    # open to the internet. Re-run this playbook after your address changes.
+    - name: Look up this workstation's public IPv4 address
+      ansible.builtin.uri:
+        url: https://checkip.amazonaws.com
+        return_content: true
+      register: _sno_aws_checkip
+      when: sno_aws_allowed_cidrs | length == 0
+
+    - name: Decide which addresses may reach the instance
+      ansible.builtin.set_fact:
+        _sno_aws_ssh_pubkey: "{{ _sno_aws_pubkey_raw.content | b64decode | trim }}"
+        _sno_aws_allowed_cidrs: >-
+          {{ sno_aws_allowed_cidrs if sno_aws_allowed_cidrs | length > 0
+             else [(_sno_aws_checkip.content | trim) ~ '/32'] }}
+
+    - name: Assert the allowed addresses are IPv4 CIDRs
+      ansible.builtin.assert:
+        that:
+          - _sno_aws_allowed_cidrs | length > 0
+          - _sno_aws_allowed_cidrs | select('match', '^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$') | list | length == _sno_aws_allowed_cidrs | length
+        fail_msg: >-
+          sno_aws_allowed_cidrs must be a list of IPv4 CIDRs (got
+          {{ _sno_aws_allowed_cidrs }}). If the checkip lookup returned
+          something odd, set the list explicitly.
+
+    - name: Render the OpenTofu manifest for the host
+      ansible.builtin.template:
+        src: templates/aws-host.tf.j2
+        dest: "{{ sno_aws_dir }}/host.tf"
+        mode: "0644"
+
+    - name: OpenTofu init
+      ansible.builtin.command:
+        cmd: tofu init -input=false
+        chdir: "{{ sno_aws_dir }}"
+      register: _sno_aws_init
+      changed_when: "'has been successfully initialized' in _sno_aws_init.stdout"
+
+    - name: OpenTofu apply (VPC, security group, instance, Elastic IP)
+      ansible.builtin.command:
+        cmd: tofu apply -auto-approve -input=false
+        chdir: "{{ sno_aws_dir }}"
+      register: _sno_aws_apply
+      changed_when: "'Resources: 0 added, 0 changed, 0 destroyed' not in _sno_aws_apply.stdout"
+
+    # -json, not -raw per output: a missing output with -raw prints a warning
+    # on stdout and exits 0 (same gotcha as bastion_ip in 01).
+    - name: Read the OpenTofu outputs
+      ansible.builtin.command:
+        cmd: tofu output -json
+        chdir: "{{ sno_aws_dir }}"
+      register: _sno_aws_outputs_raw
+      changed_when: false
+
+    - name: Parse the OpenTofu outputs
+      ansible.builtin.set_fact:
+        _sno_aws_public_ip: "{{ (_sno_aws_outputs_raw.stdout | from_json).host_public_ip.value | default('') }}"
+        _sno_aws_instance_id: "{{ (_sno_aws_outputs_raw.stdout | from_json).host_instance_id.value | default('') }}"
+
+    - name: Assert the instance has a public address
+      ansible.builtin.assert:
+        that:
+          - _sno_aws_public_ip is match('^(\d{1,3}\.){3}\d{1,3}$')
+        fail_msg: >-
+          tofu output did not return host_public_ip (got
+          "{{ _sno_aws_public_ip }}"). Check `tofu -chdir={{ sno_aws_dir }} output`.
+
+    # A known_hosts of its own: an Elastic IP is reused across rebuilds, and a
+    # stale entry in ~/.ssh/known_hosts would then block every connection.
+    - name: Write an SSH config for the instance
+      ansible.builtin.copy:
+        dest: "{{ sno_aws_dir }}/ssh_config"
+        mode: "0600"
+        content: |
+          Host {{ sno_aws_name }}
+            HostName {{ _sno_aws_public_ip }}
+            User {{ sno_aws_ssh_user }}
+            IdentityFile {{ sno_aws_dir }}/id_ed25519
+            IdentitiesOnly yes
+            UserKnownHostsFile {{ sno_aws_dir }}/known_hosts
+            StrictHostKeyChecking accept-new
+            ServerAliveInterval 30
+
+    - name: Wait for SSH on the instance
+      ansible.builtin.wait_for:
+        host: "{{ _sno_aws_public_ip }}"
+        port: 22
+        search_regex: OpenSSH
+        timeout: 600
+
+    - name: Add the instance to the inventory
+      ansible.builtin.add_host:
+        name: aws_lab_host
+        groups: aws_lab_host_group
+        ansible_host: "{{ _sno_aws_public_ip }}"
+        ansible_user: "{{ sno_aws_ssh_user }}"
+        ansible_ssh_private_key_file: "{{ sno_aws_dir }}/id_ed25519"
+        ansible_ssh_common_args: >-
+          -o IdentitiesOnly=yes
+          -o UserKnownHostsFile={{ sno_aws_dir }}/known_hosts
+          -o StrictHostKeyChecking=accept-new
+          -o ServerAliveInterval=30
+        sno_aws_public_ip: "{{ _sno_aws_public_ip }}"
+        sno_aws_instance_id: "{{ _sno_aws_instance_id }}"
+
+- name: AWS - turn the instance into a libvirt lab host
+  hosts: aws_lab_host_group
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  vars:
+    # Paths on the *instance*. vars.yml derives its paths from
+    # lookup('env', 'HOME'), and lookups run on this workstation, so those
+    # values point at the workstation's home here; rebase them instead.
+    _sno_aws_local_home: "{{ lookup('env', 'HOME') }}"
+    _sno_aws_remote_home: "{{ ansible_facts['env']['HOME'] }}"
+    _sno_aws_repo: "{{ _sno_aws_remote_home }}/{{ sno_aws_repo_dir }}"
+    _sno_aws_remote_pull_secret: "{{ _sno_aws_remote_home }}/openshift-pull-secret/openshift-pull-secret.txt"
+    _sno_aws_remote_kubeconfig: >-
+      {{ (sno_manifests_dir ~ '/auth/kubeconfig')
+         | regex_replace('^' ~ (_sno_aws_local_home | regex_escape), _sno_aws_remote_home) }}
+
+  tasks:
+    - name: Wait until the instance accepts Ansible connections
+      ansible.builtin.wait_for_connection:
+        timeout: 600
+
+    - name: Gather facts
+      ansible.builtin.setup:
+
+    # As root: on CentOS Stream 10 /run/cloud-init/cloud.cfg is root-only
+    # once cloud-init has run, so a re-run as the login user failed with
+    # PermissionError although the first run (cloud-init still busy) passed.
+    - name: Wait for cloud-init to finish
+      ansible.builtin.command:
+        cmd: cloud-init status --wait
+      become: true
+      register: _sno_aws_cloudinit
+      changed_when: false
+      # 2 = finished with recoverable errors (e.g. a deprecated key in the
+      # image's own config); the instance is still usable.
+      failed_when: _sno_aws_cloudinit.rc not in [0, 2]
+
+    # The whole point of the instance type: without this the master VM would
+    # run under TCG emulation and the install would never finish.
+    - name: Check /dev/kvm exists
+      ansible.builtin.stat:
+        path: /dev/kvm
+      register: _sno_aws_kvm
+
+    - name: Assert nested virtualization is available
+      ansible.builtin.assert:
+        that:
+          - _sno_aws_kvm.stat.exists
+        fail_msg: >-
+          /dev/kvm is missing on {{ sno_aws_instance_type }}. The instance
+          type must support nested virtualization (C8i/M8i/R8i family) and
+          cpu_options.nested_virtualization must be enabled, which host.tf
+          does — check `aws ec2 describe-instances --instance-ids
+          {{ sno_aws_instance_id }} --query
+          'Reservations[].Instances[].CpuOptions'`.
+
+    - name: Assert the instance is a RedHat-family distribution
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['os_family'] == 'RedHat'
+        fail_msg: >-
+          00-aws-host.yml bootstraps RedHat-family images only (detected
+          {{ ansible_facts['distribution'] }}); 03-expose-console.yml needs
+          one too. Point sno_aws_ami_id at a CentOS Stream / RHEL / Fedora AMI.
+
+    # sshpass lives in EPEL on EL; Fedora has it in the base repos.
+    - name: Enable EPEL (EL only)
+      ansible.builtin.dnf:
+        name: epel-release
+        state: present
+      become: true
+      when: ansible_facts['distribution'] != 'Fedora'
+
+    # The same repository get.opentofu.org/install-opentofu.sh writes for
+    # --install-method rpm; OpenTofu is not in the EL repos.
+    - name: Add the OpenTofu package repository
+      ansible.builtin.yum_repository:
+        name: opentofu
+        description: OpenTofu
+        baseurl: https://packages.opentofu.org/opentofu/tofu/rpm_any/rpm_any/$basearch
+        gpgcheck: true
+        repo_gpgcheck: false
+        gpgkey:
+          - https://get.opentofu.org/opentofu.gpg
+          - https://packages.opentofu.org/opentofu/tofu/gpgkey
+      become: true
+
+    # nmstate: `openshift-install agent create image` validates the static
+    # networkConfig in agent-config.yaml with nmstatectl.
+    # xorriso: provides mkisofs, which the dmacvicar/libvirt provider execs
+    # to build the bastion's cloud-init ISO (found on the first live run).
+    - name: Install the lab host packages
+      ansible.builtin.dnf:
+        name:
+          - acl
+          - ansible-core
+          - firewalld
+          - git
+          - libvirt
+          - nmstate
+          - policycoreutils-python-utils
+          - qemu-kvm
+          - sshpass
+          - tar
+          - tofu
+          - xorriso
+        state: present
+      become: true
+
+    # ansible.posix and kubernetes.core declare requires_ansible >= 2.16, and
+    # EL9's AppStream stops at 2.14 — the collections install with only a
+    # warning and the playbooks then fail somewhere in the middle.
+    - name: Read the ansible-core version on the instance
+      ansible.builtin.command:
+        cmd: ansible --version
+      register: _sno_aws_ansible_version
+      changed_when: false
+
+    - name: Assert ansible-core is new enough for the collections
+      vars:
+        _ver: "{{ _sno_aws_ansible_version.stdout_lines[0] | regex_findall('core ([0-9.]+)') | first | default('0') }}"
+      ansible.builtin.assert:
+        that:
+          - _ver is version('2.16', '>=')
+        fail_msg: >-
+          The instance has ansible-core {{ _ver }}; the collections in
+          requirements.yml need 2.16 or newer. Use a newer image (the default
+          sno_aws_ami_name is CentOS Stream 10) rather than EL9.
+
+    # 03-expose-console.yml opens its ports with the firewalld module, which
+    # needs the daemon. The EC2 security group is the outer filter.
+    - name: Enable firewalld
+      ansible.builtin.systemd_service:
+        name: firewalld
+        enabled: true
+        state: started
+      become: true
+
+    - name: Read the installed systemd units
+      ansible.builtin.service_facts:
+
+    # Sockets, not services: the daemons are socket-activated, and the
+    # dmacvicar/libvirt provider dials /var/run/libvirt/libvirt-sock directly,
+    # which only virtproxyd.socket provides. dnf leaves that socket enabled
+    # but *not started*, so the first `tofu apply` in 01 failed with
+    # "dial unix /var/run/libvirt/libvirt-sock: no such file or directory"
+    # while virsh (which talks to virtqemud-sock) worked fine. Only units that
+    # exist are touched: EL10 may lack virtinterfaced (netcf was dropped).
+    - name: Enable the modular libvirt daemon sockets
+      ansible.builtin.systemd_service:
+        name: "virt{{ item }}d.socket"
+        enabled: true
+        state: started
+      become: true
+      loop: [qemu, interface, network, nodedev, nwfilter, secret, storage, proxy]
+      when: ('virt' ~ item ~ 'd.service') in ansible_facts['services']
+
+    # tofu (dmacvicar/libvirt) talks to qemu:///system as the login user.
+    - name: Add the login user to the libvirt group
+      ansible.builtin.user:
+        name: "{{ ansible_user }}"
+        groups: libvirt
+        append: true
+      become: true
+      register: _sno_aws_libvirt_group
+
+    - name: Reconnect so the libvirt group membership applies
+      ansible.builtin.meta: reset_connection
+
+    - name: Check qemu:///system is reachable without sudo
+      ansible.builtin.command:
+        cmd: virsh -c qemu:///system uri
+      changed_when: false
+
+    # virsh succeeding proves nothing for tofu; see the socket task above.
+    - name: Check the socket the libvirt provider connects to exists
+      ansible.builtin.stat:
+        path: /var/run/libvirt/libvirt-sock
+      register: _sno_aws_libvirt_sock
+
+    - name: Assert the libvirt provider socket exists
+      ansible.builtin.assert:
+        that:
+          - _sno_aws_libvirt_sock.stat.exists
+          - _sno_aws_libvirt_sock.stat.issock
+        fail_msg: >-
+          /var/run/libvirt/libvirt-sock is missing, so tofu's libvirt provider
+          cannot connect. Check `systemctl status virtproxyd.socket`.
+
+    # sno_base_dir defaults to ~/sno-lab, and an EC2 login user's home is
+    # 0700, so qemu (which opens the pool images as its own uid) failed with
+    # "Cannot access storage file ... (as uid:107): Permission denied". Grant
+    # qemu traverse-only (x) on the home directory: it can reach the 0755
+    # sno-lab tree below it but still cannot list or read anything else.
+    - name: Let qemu traverse the login user's home directory
+      ansible.posix.acl:
+        path: "{{ _sno_aws_remote_home }}"
+        entity: qemu
+        etype: user
+        permissions: x
+        state: present
+      become: true
+
+    - name: Create the pull secret directory
+      ansible.builtin.file:
+        path: "{{ _sno_aws_remote_pull_secret | dirname }}"
+        state: directory
+        mode: "0700"
+
+    - name: Copy the pull secret
+      ansible.builtin.copy:
+        src: "{{ sno_pull_secret_path }}"
+        dest: "{{ _sno_aws_remote_pull_secret }}"
+        mode: "0600"
+
+    # A tarball rather than synchronize: macOS ships openrsync, which does not
+    # take every option the module passes, and ansible.builtin has no module
+    # that *creates* an archive (archive is community.general, not a
+    # dependency here). Uncompressed so its checksum only changes when a file
+    # does, which is what triggers the re-extract handler.
+    - name: Pack this repository  # noqa: command-instead-of-module
+      ansible.builtin.command:
+        cmd: >-
+          tar -cf "{{ sno_aws_dir }}/repo.tar"
+          --exclude=.git --exclude=.ansible --exclude=__pycache__
+          --exclude=coverage.xml --exclude='.mock*-coverage.xml'
+          .
+        chdir: "{{ playbook_dir }}"
+      environment:
+        # macOS tar would otherwise add AppleDouble ._* files for xattrs.
+        COPYFILE_DISABLE: "1"
+      delegate_to: localhost
+      changed_when: false
+
+    - name: Copy the repository tarball to the instance
+      ansible.builtin.copy:
+        src: "{{ sno_aws_dir }}/repo.tar"
+        dest: "{{ _sno_aws_remote_home }}/.sno-auto-builder.tar"
+        mode: "0600"
+      notify: Replace the repository copy
+
+    # The playbooks below run from the unpacked copy, so it has to be in
+    # place now rather than at the end of the play.
+    - name: Unpack the repository before using it
+      ansible.builtin.meta: flush_handlers
+
+    - name: Install the Ansible collections on the instance
+      ansible.builtin.command:
+        cmd: ansible-galaxy collection install -r requirements.yml
+        chdir: "{{ _sno_aws_repo }}"
+      register: _sno_aws_galaxy
+      changed_when: "'was installed successfully' in _sno_aws_galaxy.stdout"
+
+    - name: Create the playbook log directory
+      ansible.builtin.file:
+        path: "{{ _sno_aws_remote_home }}/sno-aws-logs"
+        state: directory
+        mode: "0700"
+      when: sno_aws_run_playbooks | length > 0
+
+    # One shell for the whole sequence, stopping at the first failure. A task
+    # loop does not stop on a failed item: on the first live run 01 failed and
+    # 02 and 03 still ran against a lab that did not exist.
+    # Async so the 40+ minute 02 survives the SSH session; tee keeps a log per
+    # playbook on the instance that outlives a failed or interrupted run. The
+    # log directory is 0700 like cycle-test.sh's.
+    - name: Run the lab playbooks on the instance
+      ansible.builtin.shell:
+        cmd: |
+          set -o pipefail
+          for pb in {{ sno_aws_run_playbooks | map('quote') | join(' ') }}; do
+            log="$HOME/sno-aws-logs/$(basename "$pb" .yml).log"
+            echo "=== $pb (log: $log)"
+            ansible-playbook "$pb" -e sno_pull_secret_path={{ _sno_aws_remote_pull_secret | quote }} 2>&1 \
+              | tee "$log" | tail -n 40 || { echo "=== $pb failed; stopping"; exit 1; }
+          done
+        chdir: "{{ _sno_aws_repo }}"
+        executable: /bin/bash
+      environment:
+        ANSIBLE_NOCOLOR: "1"
+      async: 21600
+      poll: 60
+      changed_when: true
+      when: sno_aws_run_playbooks | length > 0
+
+    - name: Check whether the cluster kubeconfig exists on the instance
+      ansible.builtin.stat:
+        path: "{{ _sno_aws_remote_kubeconfig }}"
+      register: _sno_aws_kubeconfig
+
+    # The API name resolves to the instance through the hosts entries below
+    # and reaches the cluster through 03's nginx SNI proxy on 6443.
+    - name: Fetch the cluster kubeconfig
+      ansible.builtin.fetch:
+        src: "{{ _sno_aws_remote_kubeconfig }}"
+        dest: "{{ sno_aws_dir }}/kubeconfig"
+        flat: true
+      when: _sno_aws_kubeconfig.stat.exists
+
+    # fetch has no mode option and the copy landed 0640 on the first live run;
+    # it carries cluster-admin credentials.
+    - name: Restrict the fetched kubeconfig to this user
+      ansible.builtin.file:
+        path: "{{ sno_aws_dir }}/kubeconfig"
+        mode: "0600"
+      delegate_to: localhost
+      when: _sno_aws_kubeconfig.stat.exists
+
+    # 03's own hosts-entries.txt lists the instance's *private* address;
+    # from outside AWS only the Elastic IP is reachable.
+    - name: Write /etc/hosts lines for this workstation
+      ansible.builtin.copy:
+        dest: "{{ sno_aws_dir }}/hosts-entries.txt"
+        mode: "0644"
+        content: |
+          {{ sno_aws_public_ip }} api.{{ sno_cluster_name }}.{{ sno_base_domain }}
+          {{ sno_aws_public_ip }} console-openshift-console.apps.{{ sno_cluster_name }}.{{ sno_base_domain }}
+          {{ sno_aws_public_ip }} oauth-openshift.apps.{{ sno_cluster_name }}.{{ sno_base_domain }}
+          {{ sno_aws_public_ip }} downloads-openshift-console.apps.{{ sno_cluster_name }}.{{ sno_base_domain }}
+      delegate_to: localhost
+
+    - name: Show how to use the instance
+      ansible.builtin.debug:
+        msg:
+          - "Instance {{ sno_aws_instance_id }} ({{ sno_aws_instance_type }}) at {{ sno_aws_public_ip }} — billed while it runs."
+          - "SSH:      ssh -F {{ sno_aws_dir }}/ssh_config {{ sno_aws_name }}"
+          - "Install:  cd ~/{{ sno_aws_repo_dir }} && ansible-playbook 01-infra-bastion.yml 02-create-sno-cluster.yml 03-expose-console.yml"
+          - "Console:  after 03, add {{ sno_aws_dir }}/hosts-entries.txt to this workstation's /etc/hosts"
+          - >-
+            {{ ('oc:       KUBECONFIG=' ~ sno_aws_dir ~ '/kubeconfig oc get nodes')
+               if _sno_aws_kubeconfig.stat.exists
+               else 'oc:       re-run this playbook after 02 to fetch the kubeconfig' }}
+          - "Destroy:  ansible-playbook 99-aws-destroy-host.yml"
+
+  handlers:
+    # Replaced wholesale: the workstation copy is the source of truth, and a
+    # file deleted there must not linger here. Generated lab state lives in
+    # sno_base_dir, not in the repository, so nothing of value is lost.
+    - name: Remove the previous repository copy
+      ansible.builtin.file:
+        path: "{{ _sno_aws_repo }}"
+        state: absent
+      listen: Replace the repository copy
+
+    - name: Create the repository directory
+      ansible.builtin.file:
+        path: "{{ _sno_aws_repo }}"
+        state: directory
+        mode: "0755"
+      listen: Replace the repository copy
+
+    - name: Unpack the repository
+      ansible.builtin.unarchive:
+        src: "{{ _sno_aws_remote_home }}/.sno-auto-builder.tar"
+        dest: "{{ _sno_aws_repo }}"
+        remote_src: true
+      listen: Replace the repository copy

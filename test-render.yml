@@ -324,3 +324,50 @@
           - _lvm.spec.storage.deviceClasses[0].default
           - _lvm.spec.storage.deviceClasses[0].deviceSelector.paths == ['/dev/disk/by-id/wwn-' ~ sno_master_lvms_disk_wwn]
         fail_msg: "LVMS manifests are wrong: {{ _sub.spec }} / {{ _lvm.spec }}"
+
+    # --- AWS lab host (00-aws-host.yml) ---
+    # Its own directory: the AWS provider must not share a `tofu init` with
+    # the libvirt manifests, and CI validates it as a separate root module.
+    - name: Create the AWS output directory
+      ansible.builtin.file:
+        path: /tmp/sno-rendered/aws
+        state: directory
+        mode: "0755"
+
+    - name: Render host.tf (AWS, AMI looked up)
+      ansible.builtin.template:
+        src: templates/aws-host.tf.j2
+        dest: /tmp/sno-rendered/aws/host.tf
+        mode: "0644"
+      vars:
+        _sno_aws_ssh_pubkey: "{{ _sno_ssh_pubkey }}"
+        _sno_aws_allowed_cidrs: ["198.51.100.7/32", "203.0.113.0/24"]
+        sno_aws_tags: {Owner: "ci", "cost-center": "lab"}
+
+    - name: Render host.tf (AWS, pinned AMI) for comparison
+      ansible.builtin.template:
+        src: templates/aws-host.tf.j2
+        dest: /tmp/sno-rendered/aws-host-pinned-ami.tf.txt
+        mode: "0644"
+      vars:
+        _sno_aws_ssh_pubkey: "{{ _sno_ssh_pubkey }}"
+        _sno_aws_allowed_cidrs: ["198.51.100.7/32"]
+        sno_aws_ami_id: ami-0123456789abcdef0
+        sno_aws_profile: ci-profile
+
+    - name: Assert the AWS host manifest enables nested virtualization and stays closed
+      vars:
+        _tf: "{{ lookup('ansible.builtin.file', '/tmp/sno-rendered/aws/host.tf') }}"
+        _pinned: "{{ lookup('ansible.builtin.file', '/tmp/sno-rendered/aws-host-pinned-ami.tf.txt') }}"
+      ansible.builtin.assert:
+        that:
+          - _tf is search('nested_virtualization = "enabled"')
+          - _tf is search('http_tokens = "required"')
+          - _tf is not search('0\.0\.0\.0/0",?\s*\]')
+          - _tf | regex_findall('resource "aws_vpc_security_group_ingress_rule"') | length == 4
+          - _tf is search('data "aws_ami" "host"')
+          - _pinned is not search('data "aws_ami"')
+          - _pinned is search('ami_id = "ami-0123456789abcdef0"')
+          - _pinned is search('profile = "ci-profile"')
+          - _tf is not search('profile =')
+        fail_msg: "templates/aws-host.tf.j2 rendered unexpectedly"

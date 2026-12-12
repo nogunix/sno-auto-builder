@@ -345,6 +345,22 @@
           - openshift-install
         creates: "{{ sno_installer_path }}"
 
+    # The agent ISO step execs `oc`; a fresh host (first seen on an EC2 lab
+    # host) has none. Same release directory as the installer, so they match.
+    - name: Download the oc client tarball
+      ansible.builtin.get_url:
+        url: "{{ sno_client_url }}"
+        dest: "{{ sno_tf_dir }}/openshift-client-linux.tar.gz"
+        mode: '0644'
+
+    - name: Extract the oc binary
+      ansible.builtin.unarchive:
+        src: "{{ sno_tf_dir }}/openshift-client-linux.tar.gz"
+        dest: "{{ sno_tf_dir }}"
+        include:
+          - oc
+        creates: "{{ sno_tf_dir }}/oc"
+
     # Must precede install-config: the ISO is built from the mirrored payload,
     # and the template needs the CA and the merged pull secret this sets up.
     - name: Mirror the release payload into the bastion registry
@@ -430,7 +446,8 @@
     - name: Build the agent ISO environment
       ansible.builtin.set_fact:
         _sno_iso_env: >-
-          {{ {'XDG_RUNTIME_DIR': sno_manifests_dir}
+          {{ {'XDG_RUNTIME_DIR': sno_manifests_dir,
+              'PATH': sno_tf_dir ~ ':' ~ lookup('ansible.builtin.env', 'PATH')}
              | combine({'OPENSHIFT_INSTALL_RELEASE_IMAGE_OVERRIDE': sno_release_image_override}
                        if sno_release_image_override | length > 0 else {}) }}
 
