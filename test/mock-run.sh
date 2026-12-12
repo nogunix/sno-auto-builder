@@ -240,6 +240,7 @@ fi
 # 01 must remove that one — and must leave a tracked bastion alone, since
 # re-running 01 against a working lab is documented as safe.
 bastion_undefines() { grep -c 'undefine --nvram sno01_bastion0$' "$MOCK_LOG" || true; }
+bastion_touches() { grep -cE '(destroy|undefine --nvram) sno01_bastion0$' "$MOCK_LOG" || true; }
 
 echo "==> 01 with an untracked sno01_bastion0 domain: removed before apply"
 before=$(bastion_undefines)
@@ -268,6 +269,19 @@ if MOCK_VIRSH_DOMAINS=sno01_bastion0 \
   fi
 else
   echo "!! 01 failed with a tracked bastion — see $WORKDIR/tracked.log" >&2; rc=1
+fi
+
+echo "==> 01 when tofu state list fails: bastion domain left alone"
+# A failed listing is not proof of absence; the phase only checks that the
+# cleanup was not taken, so 01's own outcome is irrelevant here.
+before=$(bastion_touches)
+MOCK_VIRSH_DOMAINS=sno01_bastion0 MOCK_TOFU_STATE_LIST_RC=1 \
+  ansible-playbook -i "$REPO_ROOT/test/inventory" --limit localhost \
+  "${OVERRIDES[@]}" "$REPO_ROOT/01-infra-bastion.yml" >"$WORKDIR/statefail.log" 2>&1 || true
+if [ "$(bastion_touches)" -eq "$before" ]; then
+  echo "    no destroy/undefine on a failed listing, as expected"
+else
+  echo "!! 01 removed the bastion although tofu state list failed — see $WORKDIR/statefail.log" >&2; rc=1
 fi
 
 # --- Negative path: the tofu-output-missing gotcha ---------------------------
