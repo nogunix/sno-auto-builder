@@ -18,6 +18,37 @@
         path: "{{ sno_aws_dir }}/host.tf"
       register: _sno_aws_tf
 
+    - name: Check for the OpenTofu state
+      ansible.builtin.stat:
+        path: "{{ sno_aws_dir }}/terraform.tfstate"
+      register: _sno_aws_tfstate
+
+    # The state, not the manifest, is the record of what exists. A missing
+    # host.tf next to a non-empty state must not read as "already torn down":
+    # the instance would keep running, and billing.
+    - name: Read the resource list from the state
+      ansible.builtin.set_fact:
+        _sno_aws_state_resources: >-
+          {{ (lookup('ansible.builtin.file', sno_aws_dir ~ '/terraform.tfstate') | from_json).resources | default([]) }}
+      no_log: true
+      when: _sno_aws_tfstate.stat.exists
+
+    - name: Assert the manifest is present while the state still holds resources
+      ansible.builtin.assert:
+        that:
+          - _sno_aws_tf.stat.exists
+        fail_msg: >-
+          {{ sno_aws_dir }}/terraform.tfstate still records
+          {{ _sno_aws_state_resources | length }} resource(s), but host.tf is
+          gone, so tofu cannot destroy them. Re-render it without applying
+          anything new — restore it from a backup, or re-run 00-aws-host.yml
+          with the same vars (it re-renders host.tf and the apply is a no-op
+          for unchanged settings) — then run this playbook again. Nothing was
+          deleted.
+      when:
+        - _sno_aws_tfstate.stat.exists
+        - _sno_aws_state_resources | length > 0
+
     - name: Stop when there is nothing to destroy
       ansible.builtin.meta: end_play
       when: not _sno_aws_tf.stat.exists

@@ -45,15 +45,21 @@
     # …}}), and that only surfaced 14 minutes into 01 as `unauthorized` from
     # quay.io during `agent create image`. 01 itself cannot check this — the
     # mocked runs use exactly such a placeholder.
+    # Only the registry *names* leave this no_log task, so the assert below
+    # can show them in its message without exposing a credential.
+    - name: Read which registries the pull secret has credentials for
+      ansible.builtin.set_fact:
+        _sno_aws_pull_secret_registries: >-
+          {{ (lookup('ansible.builtin.file', sno_pull_secret_path) | from_json).auths | default({}) | list }}
+      no_log: true
+
     - name: Assert the pull secret can pull the release payload
-      vars:
-        _auths: "{{ (lookup('ansible.builtin.file', sno_pull_secret_path) | from_json).auths | default({}) }}"
       ansible.builtin.assert:
         that:
-          - "'quay.io' in _auths"
-          - "'registry.redhat.io' in _auths"
+          - "'quay.io' in _sno_aws_pull_secret_registries"
+          - "'registry.redhat.io' in _sno_aws_pull_secret_registries"
         fail_msg: >-
-          {{ sno_pull_secret_path }} has auths for {{ _auths.keys() | list }}
+          {{ sno_pull_secret_path }} has auths for {{ _sno_aws_pull_secret_registries }}
           but not both quay.io and registry.redhat.io, so the release payload
           cannot be pulled. Is it a test placeholder? Download the real one
           from https://console.redhat.com/openshift/install/pull-secret (or
@@ -393,17 +399,19 @@
         state: directory
         mode: "0700"
 
+    # no_log: with --diff, copy would print the secret's contents.
     - name: Copy the pull secret
       ansible.builtin.copy:
         src: "{{ sno_pull_secret_path }}"
         dest: "{{ _sno_aws_remote_pull_secret }}"
         mode: "0600"
+      no_log: true
 
     # A tarball rather than synchronize: macOS ships openrsync, which does not
     # take every option the module passes, and ansible.builtin has no module
     # that *creates* an archive (archive is community.general, not a
     # dependency here). Uncompressed so its checksum only changes when a file
-    # does, which is what triggers the re-extract handler.
+    # does, which is what decides whether the copy is unpacked again.
     - name: Pack this repository  # noqa: command-instead-of-module
       ansible.builtin.command:
         cmd: >-
@@ -423,12 +431,46 @@
         src: "{{ sno_aws_dir }}/repo.tar"
         dest: "{{ _sno_aws_remote_home }}/.sno-auto-builder.tar"
         mode: "0600"
-      notify: Replace the repository copy
+      register: _sno_aws_repo_tar
 
-    # The playbooks below run from the unpacked copy, so it has to be in
-    # place now rather than at the end of the play.
-    - name: Unpack the repository before using it
-      ansible.builtin.meta: flush_handlers
+    # Keyed on a marker written only after a *successful* unpack, not on the
+    # copy's `changed`: if unpacking failed (e.g. disk full), the next run's
+    # copy is unchanged and a changed-based trigger would never retry, leaving
+    # galaxy and the playbooks to run against a half-extracted tree.
+    - name: Read the checksum recorded by the last successful unpack
+      ansible.builtin.slurp:
+        src: "{{ _sno_aws_repo }}/.sno-unpacked.sha1"
+      register: _sno_aws_unpacked
+      failed_when: false
+
+    # Replaced wholesale: the workstation copy is the source of truth, and a
+    # file deleted there must not linger here. Generated lab state lives in
+    # sno_base_dir, not in the repository, so nothing of value is lost.
+    - name: Replace the repository copy on the instance
+      when: (_sno_aws_unpacked.content | default('') | b64decode | trim) != _sno_aws_repo_tar.checksum
+      block:
+        - name: Remove the previous repository copy
+          ansible.builtin.file:
+            path: "{{ _sno_aws_repo }}"
+            state: absent
+
+        - name: Create the repository directory
+          ansible.builtin.file:
+            path: "{{ _sno_aws_repo }}"
+            state: directory
+            mode: "0755"
+
+        - name: Unpack the repository
+          ansible.builtin.unarchive:
+            src: "{{ _sno_aws_remote_home }}/.sno-auto-builder.tar"
+            dest: "{{ _sno_aws_repo }}"
+            remote_src: true
+
+        - name: Record the unpacked tarball's checksum
+          ansible.builtin.copy:
+            content: "{{ _sno_aws_repo_tar.checksum }}\n"
+            dest: "{{ _sno_aws_repo }}/.sno-unpacked.sha1"
+            mode: "0644"
 
     - name: Install the Ansible collections on the instance
       ansible.builtin.command:
@@ -481,6 +523,7 @@
         src: "{{ _sno_aws_remote_kubeconfig }}"
         dest: "{{ sno_aws_dir }}/kubeconfig"
         flat: true
+      no_log: true
       when: _sno_aws_kubeconfig.stat.exists
 
     # fetch has no mode option and the copy landed 0640 on the first live run;
@@ -517,27 +560,3 @@
                if _sno_aws_kubeconfig.stat.exists
                else 'oc:       re-run this playbook after 02 to fetch the kubeconfig' }}
           - "Destroy:  ansible-playbook 99-aws-destroy-host.yml"
-
-  handlers:
-    # Replaced wholesale: the workstation copy is the source of truth, and a
-    # file deleted there must not linger here. Generated lab state lives in
-    # sno_base_dir, not in the repository, so nothing of value is lost.
-    - name: Remove the previous repository copy
-      ansible.builtin.file:
-        path: "{{ _sno_aws_repo }}"
-        state: absent
-      listen: Replace the repository copy
-
-    - name: Create the repository directory
-      ansible.builtin.file:
-        path: "{{ _sno_aws_repo }}"
-        state: directory
-        mode: "0755"
-      listen: Replace the repository copy
-
-    - name: Unpack the repository
-      ansible.builtin.unarchive:
-        src: "{{ _sno_aws_remote_home }}/.sno-auto-builder.tar"
-        dest: "{{ _sno_aws_repo }}"
-        remote_src: true
-      listen: Replace the repository copy

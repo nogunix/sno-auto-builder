@@ -119,10 +119,10 @@ sudo dnf install -y ansible-core sshpass xorriso
 # OpenTofu official installer (adds the deb repo and installs tofu)
 curl -fsSL https://get.opentofu.org/install-opentofu.sh -o install-opentofu.sh
 chmod +x install-opentofu.sh && ./install-opentofu.sh --install-method deb
-sudo apt-get install -y ansible-core sshpass xorriso
+sudo apt-get install -y ansible-core sshpass genisoimage
 ```
 
-> `xorriso` provides `mkisofs`, which the libvirt provider runs to build the bastion's cloud-init disk; without it 01's `tofu apply` fails with `exec: "mkisofs": executable file not found`. (`genisoimage` works too.)
+> The libvirt provider runs `mkisofs` to build the bastion's cloud-init disk; without it 01's `tofu apply` fails with `exec: "mkisofs": executable file not found`. On Fedora / EL, `xorriso` provides it (so does `genisoimage`); on Ubuntu only `genisoimage` does — Debian's `xorriso` ships `xorrisofs` but no `mkisofs`.
 >
 > The playbooks pin the `dmacvicar/libvirt` provider to **0.8.3**, which `tofu init` fetches automatically from `registry.opentofu.org`. The pin is deliberate: 0.9.x is a plugin-framework rewrite with an incompatible resource schema, so it is not a drop-in upgrade.
 >

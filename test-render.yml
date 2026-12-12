@@ -571,11 +571,16 @@
       vars:
         _tf: "{{ lookup('ansible.builtin.file', '/tmp/sno-rendered/aws/host.tf') }}"
         _pinned: "{{ lookup('ansible.builtin.file', '/tmp/sno-rendered/aws-host-pinned-ami.tf.txt') }}"
+        # Every ingress rule's CIDR list, wherever 0.0.0.0/0 would sit in it.
+        # The egress rule and the default route legitimately use 0.0.0.0/0
+        # and are not in a for_each list, so they are not collected here.
+        _ingress_cidrs: "{{ _tf | regex_findall('for_each = toset\\((\\[[^\\]]*\\])\\)') | map('from_json') | flatten }}"
       ansible.builtin.assert:
         that:
           - _tf is search('nested_virtualization = "enabled"')
           - _tf is search('http_tokens = "required"')
-          - _tf is not search('0\.0\.0\.0/0",?\s*\]')
+          - "'0.0.0.0/0' not in _ingress_cidrs"
+          - _ingress_cidrs | length == 4 * 2
           - _tf | regex_findall('resource "aws_vpc_security_group_ingress_rule"') | length == 4
           - _tf is search('data "aws_ami" "host"')
           - _pinned is not search('data "aws_ami"')
