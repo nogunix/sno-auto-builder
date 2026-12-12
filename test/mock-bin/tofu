@@ -23,6 +23,12 @@ case "${1:-}" in
     echo 'Destroy complete! Resources: 4 destroyed.'
     ;;
   state)
+    if [ "${2:-}" = "list" ]; then
+      # Newline-separated addresses from MOCK_TOFU_STATE (empty = fresh state,
+      # which real tofu reports as empty output and exit 0).
+      [ -n "${MOCK_TOFU_STATE:-}" ] && printf '%s\n' "$MOCK_TOFU_STATE"
+      exit 0
+    fi
     # `tofu state rm ...` on a fresh state: the playbooks wrap this in
     # failed_when:false, so a non-zero exit is the realistic path.
     echo "Invalid target \"${3:-}\"" >&2

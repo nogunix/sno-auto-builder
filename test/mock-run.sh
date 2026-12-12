@@ -235,6 +235,41 @@ else
   rc=1
 fi
 
+# --- 01 and a bastion domain the state does not track ------------------------
+# A failed apply can leave the domain defined in libvirt but not in the state;
+# 01 must remove that one — and must leave a tracked bastion alone, since
+# re-running 01 against a working lab is documented as safe.
+bastion_undefines() { grep -c 'undefine --nvram sno01_bastion0$' "$MOCK_LOG" || true; }
+
+echo "==> 01 with an untracked sno01_bastion0 domain: removed before apply"
+before=$(bastion_undefines)
+if MOCK_VIRSH_DOMAINS=sno01_bastion0 MOCK_TOFU_STATE="libvirt_pool.default" \
+     ansible-playbook -i "$REPO_ROOT/test/inventory" --limit localhost \
+     "${OVERRIDES[@]}" "$REPO_ROOT/01-infra-bastion.yml" >"$WORKDIR/orphan.log" 2>&1; then
+  if [ "$(bastion_undefines)" -eq $((before + 1)) ]; then
+    echo "    undefined the untracked domain, as expected"
+  else
+    echo "!! 01 did not undefine the untracked bastion domain" >&2; rc=1
+  fi
+else
+  echo "!! 01 failed with an untracked bastion domain — see $WORKDIR/orphan.log" >&2; rc=1
+fi
+
+echo "==> 01 with a bastion the state tracks: left alone"
+before=$(bastion_undefines)
+if MOCK_VIRSH_DOMAINS=sno01_bastion0 \
+     MOCK_TOFU_STATE=$'libvirt_pool.default\nlibvirt_domain.sno01_bastion0' \
+     ansible-playbook -i "$REPO_ROOT/test/inventory" --limit localhost \
+     "${OVERRIDES[@]}" "$REPO_ROOT/01-infra-bastion.yml" >"$WORKDIR/tracked.log" 2>&1; then
+  if [ "$(bastion_undefines)" -eq "$before" ]; then
+    echo "    tracked bastion untouched, as expected"
+  else
+    echo "!! 01 undefined a bastion the state still tracks" >&2; rc=1
+  fi
+else
+  echo "!! 01 failed with a tracked bastion — see $WORKDIR/tracked.log" >&2; rc=1
+fi
+
 # --- Negative path: the tofu-output-missing gotcha ---------------------------
 # A missing output makes real tofu warn on *stdout* and exit 0, so the callers
 # validate the IPv4 shape rather than the exit code. Prove the assert catches it.
