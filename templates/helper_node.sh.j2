@@ -1,6 +1,7 @@
 #!/bin/bash
 
-# Bastion helper services setup for SNO (Single Node OpenShift)
+# Bastion helper services setup for SNO (Single Node OpenShift) or a
+# compact three-master cluster (sno_topology)
 # Cluster: {{ sno_cluster_name }}.{{ sno_base_domain }}
 
 PLATFORM=${PLATFORM:-none}
@@ -49,7 +50,9 @@ cat <<EOF >> /etc/hosts
 {{ sno_api_vip }} api.{{ sno_cluster_name }}.{{ sno_base_domain }}
 {{ sno_api_vip }} api-int.{{ sno_cluster_name }}.{{ sno_base_domain }}
 
-{{ sno_master_ip }} master0.{{ sno_cluster_name }}.{{ sno_base_domain }} master0
+{% for _m in sno_masters %}
+{{ _m.ip }} {{ _m.name }}.{{ sno_cluster_name }}.{{ sno_base_domain }} {{ _m.name }}
+{% endfor %}
 EOF
 
 cat <<EOF > /etc/NetworkManager/conf.d/90-dns-none.conf
@@ -151,24 +154,32 @@ listen api-server-6443
   option  httpchk GET /readyz HTTP/1.0
   option  log-health-checks
   balance roundrobin
-  server master0 master0.{{ sno_cluster_name }}.{{ sno_base_domain }}:6443 weight 1 verify none check check-ssl inter 10s fall 2 rise 3
+{% for _m in sno_masters %}
+  server {{ _m.name }} {{ _m.name }}.{{ sno_cluster_name }}.{{ sno_base_domain }}:6443 weight 1 verify none check check-ssl inter 10s fall 2 rise 3
+{% endfor %}
 
 listen machine-config-server-22623
   bind *:22623
   mode tcp
-  server master0 master0.{{ sno_cluster_name }}.{{ sno_base_domain }}:22623 check inter 1s
+{% for _m in sno_masters %}
+  server {{ _m.name }} {{ _m.name }}.{{ sno_cluster_name }}.{{ sno_base_domain }}:22623 check inter 1s
+{% endfor %}
 
 listen ingress-router-443
   bind *:443
   mode tcp
   balance source
-  server master0 master0.{{ sno_cluster_name }}.{{ sno_base_domain }}:443 check inter 1s
+{% for _m in sno_masters %}
+  server {{ _m.name }} {{ _m.name }}.{{ sno_cluster_name }}.{{ sno_base_domain }}:443 check inter 1s
+{% endfor %}
 
 listen ingress-router-80
   bind *:80
   mode tcp
   balance source
-  server master0 master0.{{ sno_cluster_name }}.{{ sno_base_domain }}:80 check inter 1s
+{% for _m in sno_masters %}
+  server {{ _m.name }} {{ _m.name }}.{{ sno_cluster_name }}.{{ sno_base_domain }}:80 check inter 1s
+{% endfor %}
 EOF
 
 semanage port -a -t http_port_t -p tcp 6443

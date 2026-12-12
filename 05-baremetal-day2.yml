@@ -23,7 +23,13 @@
         that:
           - sno_master_layout == 'baremetal'
           - sno_disconnected | bool
-        fail_msg: 05-baremetal-day2.yml needs sno_master_layout=baremetal and sno_disconnected=true.
+          # The NNCP and the iSCSI login below address master0 only (one
+          # storage / VLAN address each); a compact cluster would be left
+          # with two unconfigured masters.
+          - sno_topology == 'sno'
+        fail_msg: >-
+          05-baremetal-day2.yml needs sno_master_layout=baremetal,
+          sno_disconnected=true and sno_topology=sno.
 
     - name: Read bastion IP from the OpenTofu output
       ansible.builtin.command:

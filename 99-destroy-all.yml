@@ -38,13 +38,27 @@
     # created out of band, or already partially torn down). Every one of these
     # is expected to fail when the object is simply not there, hence
     # failed_when: false — the following tasks do not depend on them.
+    #
+    # Every master in sno_master_nodes and every worker in sno_workers, not
+    # only the current topology's: flipping sno_topology back to "sno" before
+    # tearing down must not leak master1/master2.
+    - name: Remove cluster node domains left behind by tofu destroy
+      ansible.builtin.command:
+        cmd: "virsh -c qemu:///system {{ item.0 }} {{ sno_prefix }}_{{ item.1 }}"
+      loop: >-
+        {{ ['destroy', 'undefine --nvram']
+           | product(sno_master_nodes | map(attribute='name') | list
+                     + sno_workers | map(attribute='name') | list)
+           | list }}
+      loop_control:
+        label: "{{ item.0 }} {{ sno_prefix }}_{{ item.1 }}"
+      failed_when: false
+      changed_when: false
+
     - name: Remove libvirt objects left behind by tofu destroy
       ansible.builtin.command:
         cmd: "virsh -c qemu:///system {{ item }}"
       loop:
-        - "undefine --nvram {{ sno_prefix }}_master0"
-        - "destroy {{ sno_prefix }}_{{ sno_worker_name }}"
-        - "undefine --nvram {{ sno_prefix }}_{{ sno_worker_name }}"
         - "destroy {{ sno_prefix }}_bastion0"
         - "undefine --nvram {{ sno_prefix }}_bastion0"
         - "net-destroy {{ sno_prefix }}_network"

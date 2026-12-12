@@ -13,6 +13,17 @@
       -----BEGIN CERTIFICATE-----
       MIIBfakeCertificateForCITestingOnlyNotARealKeyAtAll
       -----END CERTIFICATE-----
+    # Two day-2 workers: the default first one plus a second, to exercise the
+    # per-worker files of 06-add-worker.yml.
+    _ci_workers:
+      - "{{ sno_workers[0] }}"
+      - name: worker1
+        ip: "192.168.10.21"
+        mgmt_vlan_ip: "192.168.120.21"
+        nics:
+          - {name: eno1, mac: "52:54:00:26:a1:50", network: sno}
+          - {name: eno2, mac: "52:54:00:26:a1:51", network: sno}
+          - {name: eno3, mac: "52:54:00:26:a1:52", network: storage}
   tasks:
     # set_fact, not play `vars:`: vars_files outranks play vars, so these
     # overrides were silently ignored and the rendered files carried
@@ -324,6 +335,207 @@
           - _lvm.spec.storage.deviceClasses[0].default
           - _lvm.spec.storage.deviceClasses[0].deviceSelector.paths == ['/dev/disk/by-id/wwn-' ~ sno_master_lvms_disk_wwn]
         fail_msg: "LVMS manifests are wrong: {{ _sub.spec }} / {{ _lvm.spec }}"
+
+    - name: Assert SeaweedFS Service exposes gRPC ports for weed shell
+      no_log: true
+      vars:
+        _s3_docs: "{{ lookup('ansible.builtin.file', '/tmp/sno-rendered/rhoai-s3.yaml') | ansible.builtin.from_yaml_all | list }}"
+        _s3_svc: "{{ (_s3_docs | selectattr('kind', 'equalto', 'Service') | list)[0] }}"
+        _s3_ports: "{{ _s3_svc.spec.ports | map(attribute='port') | list }}"
+      ansible.builtin.assert:
+        that:
+          - 19333 in _s3_ports
+          - 18888 in _s3_ports
+        fail_msg: "SeaweedFS Service is missing gRPC ports required by weed shell: {{ _s3_ports }}"
+
+    # --- Compact topology (sno_topology: compact) ---
+    # A directory of its own so `tofu validate` can check the three master
+    # domains and a day-2 worker together with the infrastructure they
+    # reference; next to the SNO renders above they would redeclare master0.
+    - name: Create the compact output directory
+      ansible.builtin.file:
+        path: /tmp/sno-rendered/compact
+        state: directory
+        mode: "0755"
+
+    - name: Render infra.tf and bastion.tf (compact)
+      ansible.builtin.template:
+        src: "templates/{{ item.src }}"
+        dest: "/tmp/sno-rendered/compact/{{ item.dest }}"
+        mode: "0644"
+      loop:
+        - {src: infra.tf.j2, dest: infra.tf}
+        - {src: bastion.tf.j2, dest: "{{ sno_prefix }}_bastion0.tf"}
+      vars:
+        sno_topology: compact
+
+    - name: Render one master.tf per compact master
+      ansible.builtin.template:
+        src: templates/master.tf.j2
+        dest: "/tmp/sno-rendered/compact/{{ sno_prefix }}_cluster_{{ item.name }}.tf"
+        mode: "0644"
+      loop: "{{ sno_master_nodes[:3] }}"
+      vars:
+        sno_topology: compact
+        _sno_master: "{{ item }}"
+
+    - name: Render the day-2 worker tf files (compact, single layout)
+      ansible.builtin.template:
+        src: templates/worker.tf.j2
+        dest: "/tmp/sno-rendered/compact/{{ sno_prefix }}_{{ item.name }}.tf"
+        mode: "0644"
+      loop: "{{ _ci_workers }}"
+      vars:
+        _sno_worker: "{{ item }}"
+
+    # Separate, with no_log: install-config embeds the pull secret.
+    - name: Render install-config.yaml (compact)
+      ansible.builtin.template:
+        src: templates/install-config.yaml.j2
+        dest: /tmp/sno-rendered/compact/install-config.yaml
+        mode: "0600"
+      no_log: true
+      vars:
+        sno_topology: compact
+
+    - name: Render agent-config and helper_node.sh (compact)
+      ansible.builtin.template:
+        src: "templates/{{ item.src }}"
+        dest: "/tmp/sno-rendered/compact/{{ item.dest }}"
+        mode: "0644"
+      loop:
+        - {src: agent-config.yaml.j2, dest: agent-config.yaml}
+        - {src: helper_node.sh.j2, dest: helper_node.sh}
+      vars:
+        sno_topology: compact
+
+    - name: Render agent-config and the boot-order XSLT (compact, baremetal layout)
+      ansible.builtin.template:
+        src: "templates/{{ item.src }}"
+        dest: "/tmp/sno-rendered/compact/{{ item.dest }}"
+        mode: "0644"
+      loop:
+        - {src: agent-config.yaml.j2, dest: agent-config-baremetal.yaml}
+        - {src: master-bootorder.xsl.j2, dest: master2-bootorder.xsl}
+      vars:
+        sno_topology: compact
+        sno_master_layout: baremetal
+        _sno_master: "{{ sno_master_nodes[2] }}"
+
+    - name: Render nodes-config.yaml for both layouts
+      ansible.builtin.template:
+        src: templates/nodes-config.yaml.j2
+        dest: "/tmp/sno-rendered/compact/nodes-config-{{ item }}.yaml"
+        mode: "0644"
+      loop:
+        - single
+        - baremetal
+      vars:
+        sno_master_layout: "{{ item }}"
+        _sno_worker: "{{ _ci_workers[1] }}"
+
+    - name: Assert install-config asks for three masters and no workers
+      vars:
+        _ic: "{{ lookup('ansible.builtin.file', '/tmp/sno-rendered/compact/install-config.yaml') | from_yaml }}"
+        _sno_ic: "{{ lookup('ansible.builtin.file', '/tmp/sno-rendered/install-config.yaml') | from_yaml }}"
+      ansible.builtin.assert:
+        that:
+          - _ic.controlPlane.replicas == 3
+          - _ic.compute[0].replicas == 0
+          - "'none' in _ic.platform"
+          - _sno_ic.controlPlane.replicas == 1
+        fail_msg: "controlPlane/compute replicas do not follow sno_topology"
+
+    - name: Assert the compact agent-config lists three distinct masters
+      vars:
+        _ac: "{{ lookup('ansible.builtin.file', '/tmp/sno-rendered/compact/' ~ item) | from_yaml }}"
+        _macs: "{{ _ac.hosts | map(attribute='interfaces') | flatten | map(attribute='macAddress') | list }}"
+      ansible.builtin.assert:
+        that:
+          - _ac.hosts | length == 3
+          - _ac.hosts | map(attribute='role') | unique | list == ['master']
+          - _ac.hosts[0].hostname is match('^master0\.')
+          - _ac.rendezvousIP == sno_master_ip
+          - _macs | unique | list | length == _macs | length
+          - >-
+            _ac.hosts | map(attribute='networkConfig.interfaces') | flatten
+            | selectattr('ipv4', 'defined') | map(attribute='ipv4.address') | flatten
+            | map(attribute='ip') | list
+            == sno_master_nodes[:3] | map(attribute='ip') | list
+        fail_msg: "{{ item }} is wrong: {{ _ac.hosts }}"
+      loop:
+        - agent-config.yaml
+        - agent-config-baremetal.yaml
+
+    - name: Assert the bastion load-balances and resolves all three masters
+      vars:
+        _sh: "{{ lookup('ansible.builtin.file', '/tmp/sno-rendered/compact/helper_node.sh') }}"
+        _sno_sh: "{{ lookup('ansible.builtin.file', '/tmp/sno-rendered/helper_node.sh') }}"
+      ansible.builtin.assert:
+        that:
+          # 4 listeners (6443, 22623, 443, 80) x 3 masters.
+          - _sh | regex_findall('(?m)^  server master[0-2] ') | length == 12
+          - _sno_sh | regex_findall('(?m)^  server master[0-2] ') | length == 4
+          - _sh is search('(?m)^' ~ (sno_master_nodes[2].ip | regex_escape) ~ ' master2\.')
+        fail_msg: "helper_node.sh does not follow sno_topology"
+
+    - name: Assert each compact master gets its own domain, MAC and sizing
+      vars:
+        _tf: "{{ lookup('ansible.builtin.file', '/tmp/sno-rendered/compact/' ~ sno_prefix ~ '_cluster_' ~ item.name ~ '.tf') }}"
+      ansible.builtin.assert:
+        that:
+          - _tf is search('resource "libvirt_domain" "' ~ sno_prefix ~ '_' ~ item.name ~ '"')
+          - _tf is search('mac\s+=\s+"' ~ item.mac ~ '"')
+          - _tf is search('memory\s+=\s+' ~ sno_compact_master_memory ~ ' \* 1024')
+          - _tf is search('vcpu\s+=\s+' ~ sno_compact_master_vcpu ~ '\n')
+        fail_msg: "master.tf for {{ item.name }} is wrong"
+      loop: "{{ sno_master_nodes[:3] }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Assert the compact bastion is smaller only when connected
+      vars:
+        _tf: "{{ lookup('ansible.builtin.file', '/tmp/sno-rendered/compact/' ~ sno_prefix ~ '_bastion0.tf') }}"
+        _sno_tf: "{{ lookup('ansible.builtin.file', '/tmp/sno-rendered/' ~ sno_prefix ~ '_bastion0.tf') }}"
+      ansible.builtin.assert:
+        that:
+          - _tf is search('memory\s+=\s+' ~ sno_compact_bastion_memory ~ ' \* 1024')
+          - _sno_tf is search('memory\s+=\s+' ~ sno_bastion_memory ~ ' \* 1024')
+
+    - name: Assert the per-master boot-order XSLT matches that master's root WWN
+      ansible.builtin.assert:
+        that:
+          - >-
+            lookup('ansible.builtin.file', '/tmp/sno-rendered/compact/master2-bootorder.xsl')
+            is search("disk\[wwn='" ~ sno_master_root_device_hints.wwn ~ "'\]")
+
+    - name: Assert nodes-config parses in both layouts and uses the worker's own addresses
+      vars:
+        _nc: "{{ lookup('ansible.builtin.file', '/tmp/sno-rendered/compact/nodes-config-' ~ item ~ '.yaml') | from_yaml }}"
+        _ifaces: "{{ _nc.hosts[0].networkConfig.interfaces }}"
+      ansible.builtin.assert:
+        that:
+          - _nc.hosts | length == 1
+          - _nc.hosts[0].hostname is match('^' ~ _ci_workers[1].name ~ '\.')
+          - _ifaces | selectattr('ipv4.address', 'defined') | map(attribute='ipv4.address') | flatten
+            | map(attribute='ip') | first == _ci_workers[1].ip
+          - (item == 'single') == (_ifaces | selectattr('type', 'equalto', 'bond') | list | length == 0)
+          - (item == 'single') == (_nc.hosts[0].interfaces | length == 1)
+        fail_msg: "nodes-config ({{ item }}) is wrong: {{ _nc }}"
+      loop:
+        - single
+        - baremetal
+
+    - name: Assert each worker boots its own node ISO
+      vars:
+        _tf: "{{ lookup('ansible.builtin.file', '/tmp/sno-rendered/compact/' ~ sno_prefix ~ '_' ~ item.name ~ '.tf') }}"
+      ansible.builtin.assert:
+        that:
+          - _tf is search('/worker/' ~ item.name ~ '/node\.x86_64\.iso"')
+          - _tf | regex_findall('network_interface \{') | length == 1
+      loop: "{{ _ci_workers }}"
+      loop_control:
+        label: "{{ item.name }}"
 
     # --- AWS lab host (00-aws-host.yml) ---
     # Its own directory: the AWS provider must not share a `tofu init` with

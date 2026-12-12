@@ -23,7 +23,7 @@
 | 03 (コンソール公開) | 実機確認 | 9 秒 | — |
 | ワークステーションからの到達性 (EIP 経由、SG は自分の /32 のみ) | 実機確認 | console 443 → 200、oauth → 403 (ルートパスの正常応答)、80 → 302、API 6443 `/version` → v1.36.6、`oc get nodes,clusterversion` OK | `/etc/hosts` を書かずに `curl --resolve` / `oc --server=https://<EIP>:6443 --tls-server-name=api...` で確認 |
 | `00` の再実行 (冪等性) | 実機確認 | 成功。変化はリポジトリの再転送と kubeconfig 取得のみ | `tofu init` は毎回 changed になる (01 と同じ判定方法) |
-| compact (3 マスター) on AWS | 【未実施】 | — | main に compact が未マージのため対象外。r8i.4xlarge (128 GiB) を想定 |
+| compact (3 マスター) on AWS | 【未実施】 | — | 検証時点で main に compact が未マージだったため対象外。r8i.4xlarge (128 GiB) を想定 |
 | disconnected on AWS | 【未実施】 | — | ルートボリュームの拡張 (`sno_aws_root_volume_size`) が必要になる見込み |
 
 ---

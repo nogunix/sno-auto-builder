@@ -1,36 +1,47 @@
 # Worker added day 2 with `oc adm node-image create` (06-add-worker.yml).
 # Not a Machine API machine: libvirt and the cluster know nothing of each
 # other, exactly like a bare-metal node joined to an ABI/UPI cluster.
-resource "libvirt_volume" "{{ sno_prefix }}_{{ sno_worker_name }}_root" {
-  name   = "{{ sno_prefix }}_{{ sno_worker_name }}_root.qcow2"
+{#  Rendered once per worker with _sno_worker set to one entry of sno_workers;
+    the first worker without it. #}
+{% set _w = _sno_worker | default(sno_workers[0]) %}
+{% set _n = sno_prefix ~ '_' ~ _w.name %}
+resource "libvirt_volume" "{{ _n }}_root" {
+  name   = "{{ _n }}_root.qcow2"
   pool   = libvirt_pool.default.name
   format = "qcow2"
-  size   = {{ sno_worker_disk_size }} * 1024 * 1024 * 1024
+  size   = {{ _w.disk_size | default(sno_worker_disk_size) }} * 1024 * 1024 * 1024
 }
 
-resource "libvirt_domain" "{{ sno_prefix }}_{{ sno_worker_name }}" {
-  name      = "{{ sno_prefix }}_{{ sno_worker_name }}"
-  vcpu      = {{ sno_worker_vcpu }}
-  memory    = {{ sno_worker_memory }} * 1024
+resource "libvirt_domain" "{{ _n }}" {
+  name      = "{{ _n }}"
+  vcpu      = {{ _w.vcpu | default(sno_worker_vcpu) }}
+  memory    = {{ _w.memory | default(sno_worker_memory) }} * 1024
   autostart = true
 
   cpu {
     mode = "host-passthrough"
   }
 
-{% for _nic in sno_worker_nics %}
+{% if sno_master_layout == 'baremetal' %}
+{% for _nic in _w.nics %}
   network_interface {
     network_id = libvirt_network.{{ sno_prefix }}_{{ 'network' if _nic.network == 'sno' else 'storage' }}.id
     mac        = "{{ _nic.mac }}"
   }
 {% endfor %}
+{% else %}
+  network_interface {
+    network_id = libvirt_network.{{ sno_prefix }}_network.id
+    mac        = "{{ (_w.nics | selectattr('network', 'equalto', 'sno') | first).mac }}"
+  }
+{% endif %}
 
   disk {
-    file = "{{ sno_worker_dir }}/node.x86_64.iso"
+    file = "{{ sno_worker_dir }}/{{ _w.name }}/node.x86_64.iso"
   }
 
   disk {
-    volume_id = libvirt_volume.{{ sno_prefix }}_{{ sno_worker_name }}_root.id
+    volume_id = libvirt_volume.{{ _n }}_root.id
     scsi      = true
   }
 

@@ -1,0 +1,50 @@
+---
+# Included by test-validate.yml once per topology. The two lineinfile tasks
+# are copies of the bastion re-sync in 01-infra-bastion.yml, pointed at
+# scratch files; keep them in step with it.
+- name: "Re-sync the master hosts entries ({{ _test_topology }})"
+  ansible.builtin.lineinfile:
+    path: /tmp/sno-validate/live-hosts
+    regexp: '\s{{ (item.name ~ "." ~ sno_cluster_name ~ "." ~ sno_base_domain) | regex_escape }}(\s|$)'
+    line: "{{ item.ip }} {{ item.name }}.{{ sno_cluster_name }}.{{ sno_base_domain }} {{ item.name }}"
+    state: >-
+      {{ 'present'
+         if item.name in (sno_master_nodes[:3] if _test_topology == 'compact' else sno_master_nodes[:1]) | map(attribute='name')
+         else 'absent' }}
+  loop: "{{ sno_master_nodes }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: "Re-sync the HAProxy master backends ({{ _test_topology }})"
+  ansible.builtin.lineinfile:
+    path: /tmp/sno-validate/live-haproxy.cfg
+    insertafter: '^listen {{ item.0.listen }}$'
+    regexp: '^\s+server {{ item.1.name | regex_escape }} .*:{{ item.0.port }} '
+    line: >-
+      {{ '  server ' ~ item.1.name ~ ' ' ~ item.1.name ~ '.' ~ sno_cluster_name ~ '.' ~ sno_base_domain
+         ~ ':' ~ item.0.port ~ ' ' ~ item.0.opts }}
+    state: >-
+      {{ 'present'
+         if item.1.name in (sno_master_nodes[:3] if _test_topology == 'compact' else sno_master_nodes[:1]) | map(attribute='name')
+         else 'absent' }}
+  loop: "{{ _sno_haproxy_listens | product(sno_master_nodes) | list }}"
+  loop_control:
+    label: "{{ item.1.name }}:{{ item.0.port }}"
+  vars:
+    _sno_haproxy_listens:
+      - {listen: api-server-6443, port: '6443', opts: 'weight 1 verify none check check-ssl inter 10s fall 2 rise 3'}
+      - {listen: machine-config-server-22623, port: '22623', opts: 'check inter 1s'}
+      - {listen: ingress-router-443, port: '443', opts: 'check inter 1s'}
+      - {listen: ingress-router-80, port: '80', opts: 'check inter 1s'}
+
+# Order inside a listen section does not matter to HAProxy, and the hosts
+# block's blank lines are cosmetic, so compare sorted non-blank lines.
+- name: "Assert the re-synced files match a fresh render for {{ _test_topology }}"
+  ansible.builtin.assert:
+    that:
+      - _live | select | sort == _want | select | sort
+    fail_msg: "{{ item }} after re-sync to {{ _test_topology }}: {{ _live | select | sort | symmetric_difference(_want | select | sort) }}"
+  loop: [haproxy.cfg, hosts]
+  vars:
+    _live: "{{ lookup('ansible.builtin.file', '/tmp/sno-validate/live-' ~ item).splitlines() }}"
+    _want: "{{ lookup('ansible.builtin.file', '/tmp/sno-validate/' ~ _test_topology ~ '-' ~ item).splitlines() }}"

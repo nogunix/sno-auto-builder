@@ -88,6 +88,14 @@ jobs:
       - name: tofu fmt
         run: tofu -chdir=/tmp/sno-rendered fmt -check -diff
 
+      # sno_topology: compact — three master domains plus two day-2 workers,
+      # rendered into their own directory by test-render.yml.
+      - name: tofu init / validate / fmt (compact topology)
+        run: |
+          tofu -chdir=/tmp/sno-rendered/compact init -backend=false
+          tofu -chdir=/tmp/sno-rendered/compact validate
+          tofu -chdir=/tmp/sno-rendered/compact fmt -check -diff
+
       # 00-aws-host.yml's manifest, a root module of its own (AWS provider).
       # validate needs no credentials; only plan/apply would.
       - name: tofu init / validate / fmt (AWS lab host)

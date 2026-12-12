@@ -1,20 +1,23 @@
 # nodes-config.yaml for `oc adm node-image create` (06-add-worker.yml).
-# Same NMState shape as the master's agent-config (bond0 active-backup over
-# the two cluster NICs); the management VLAN is configured at boot here when
-# sno_worker_vlan_at_boot is true, to exercise a VLAN in the boot-time network
-# config (guide §5.7, KB 7137185).
+# Same NMState shape as the masters' agent-config: layout "baremetal" uses
+# bond0 active-backup over the two cluster NICs, and the management VLAN is
+# configured at boot when sno_worker_vlan_at_boot is true, to exercise a VLAN
+# in the boot-time network config (guide §5.7, KB 7137185). Layout "single"
+# uses one NIC, named sno_interface.
+{% set _w = _sno_worker | default(sno_workers[0]) %}
 hosts:
-  - hostname: {{ sno_worker_name }}.{{ sno_cluster_name }}.{{ sno_base_domain }}
+  - hostname: {{ _w.name }}.{{ sno_cluster_name }}.{{ sno_base_domain }}
     rootDeviceHints:
       deviceName: /dev/sda
+{% if sno_master_layout == 'baremetal' %}
     interfaces:
-{% for _nic in sno_worker_nics %}
+{% for _nic in _w.nics %}
       - name: {{ _nic.name }}
         macAddress: {{ _nic.mac }}
 {% endfor %}
     networkConfig:
       interfaces:
-{% for _nic in sno_worker_nics if _nic.network == 'sno' %}
+{% for _nic in _w.nics if _nic.network == 'sno' %}
         - name: {{ _nic.name }}
           type: ethernet
           state: up
@@ -28,13 +31,13 @@ hosts:
             options:
               miimon: "100"
             port:
-{% for _nic in sno_worker_nics if _nic.network == 'sno' %}
+{% for _nic in _w.nics if _nic.network == 'sno' %}
               - {{ _nic.name }}
 {% endfor %}
           ipv4:
             enabled: true
             address:
-              - ip: {{ sno_worker_ip }}
+              - ip: {{ _w.ip }}
                 prefix-length: {{ sno_machine_network.split('/')[1] }}
             dhcp: false
           ipv6:
@@ -49,7 +52,7 @@ hosts:
           ipv4:
             enabled: true
             address:
-              - ip: {{ sno_mgmt_vlan_worker_ip }}
+              - ip: {{ _w.mgmt_vlan_ip }}
                 prefix-length: {{ sno_mgmt_vlan_network.split('/')[1] }}
             dhcp: false
           ipv6:
@@ -65,3 +68,33 @@ hosts:
             next-hop-address: {{ sno_gateway }}
             next-hop-interface: {{ sno_master_bond_name }}
             table-id: 254
+{% else %}
+{% set _mac = (_w.nics | selectattr('network', 'equalto', 'sno') | first).mac %}
+    interfaces:
+      - name: {{ sno_interface }}
+        macAddress: {{ _mac }}
+    networkConfig:
+      interfaces:
+        - name: {{ sno_interface }}
+          type: ethernet
+          state: up
+          mac-address: {{ _mac }}
+          ipv4:
+            enabled: true
+            address:
+              - ip: {{ _w.ip }}
+                prefix-length: {{ sno_machine_network.split('/')[1] }}
+            dhcp: false
+          ipv6:
+            enabled: false
+      dns-resolver:
+        config:
+          server:
+            - {{ sno_proxy_ip }}
+      routes:
+        config:
+          - destination: 0.0.0.0/0
+            next-hop-address: {{ sno_gateway }}
+            next-hop-interface: {{ sno_interface }}
+            table-id: 254
+{% endif %}

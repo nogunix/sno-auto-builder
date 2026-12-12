@@ -4,8 +4,13 @@
 # (via the mirror when disconnected), a libvirt VM boots it, and the CSRs are
 # approved by hand — the standard flow for an ABI/UPI bare-metal cluster.
 #
-# Needs sno_master_layout: baremetal (the worker reuses the storage network
-# and the bond layout). Tags: iso, vm, csr
+# Works with both master layouts: "single" gives each worker one NIC,
+# "baremetal" the bond plus the storage NIC. Every worker in sno_workers is
+# processed; each has its own asset directory, OpenTofu file and targeted
+# apply, so re-running with a longer list adds the new workers and leaves the
+# existing ones alone. Typical use: a compact cluster (sno_topology: compact)
+# grown into a multi-node cluster with one or two dedicated workers.
+# Tags: iso, vm, csr
 - name: SNO add worker - prerequisites
   hosts: localhost
   gather_facts: false
@@ -13,10 +18,34 @@
     - vars.yml
   tags: always
   tasks:
-    - name: Assert the layout supports a worker
+    - name: Assert the worker list is usable
       ansible.builtin.assert:
         that:
-          - sno_master_layout == 'baremetal'
+          - sno_master_layout in ['single', 'baremetal']
+          - sno_workers | length > 0
+          - _names | unique | list | length == _names | length
+          - _names | intersect(sno_master_nodes | map(attribute='name') | list) | length == 0
+          - sno_workers | map(attribute='ip') | unique | list | length == sno_workers | length
+          - sno_workers | map(attribute='ip') | intersect(sno_masters | map(attribute='ip') | list) | length == 0
+          - sno_workers | rejectattr('nics', 'defined') | list | length == 0
+          - _macs | unique | list | length == _macs | length
+        fail_msg: >-
+          Every entry of sno_workers needs a unique name, ip and nics (with
+          unique MACs), none of which may collide with a master. Got names
+          {{ _names }}, MACs {{ _macs }}.
+      vars:
+        _names: "{{ sno_workers | map(attribute='name') | list }}"
+        _macs: "{{ sno_workers | map(attribute='nics', default=[]) | flatten | map(attribute='mac') | list }}"
+
+    - name: Assert a single-layout worker has a cluster NIC
+      ansible.builtin.assert:
+        that:
+          - item.nics | selectattr('network', 'equalto', 'sno') | list | length > 0
+        fail_msg: "{{ item.name }} has no nics entry with network: sno"
+      loop: "{{ sno_workers }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when: sno_master_layout == 'single'
 
     - name: Read bastion IP from the OpenTofu output
       ansible.builtin.command:
@@ -56,8 +85,8 @@
         creates: "{{ sno_tf_dir }}/oc"
       when: not _sno_oc_bin.stat.exists
 
-# §5.3.2: A and PTR for the new node. dnsmasq answers both from /etc/hosts.
-- name: SNO add worker - DNS on the bastion
+# §5.3.2: A and PTR for the new nodes. dnsmasq answers both from /etc/hosts.
+- name: SNO add worker - DNS and load balancer on the bastion
   hosts: bastion_server
   gather_facts: false
   become: true
@@ -65,18 +94,45 @@
     - vars.yml
   tags: iso
   tasks:
-    - name: Add the worker to the bastion's /etc/hosts
+    - name: Add the workers to the bastion's /etc/hosts
       ansible.builtin.lineinfile:
         path: /etc/hosts
-        regexp: '\s{{ (sno_worker_name ~ "." ~ sno_cluster_name ~ "." ~ sno_base_domain) | regex_escape }}(\s|$)'
-        line: "{{ sno_worker_ip }} {{ sno_worker_name }}.{{ sno_cluster_name }}.{{ sno_base_domain }} {{ sno_worker_name }}"
-      notify: Restart dnsmasq
+        regexp: '\s{{ (item.name ~ "." ~ sno_cluster_name ~ "." ~ sno_base_domain) | regex_escape }}(\s|$)'
+        line: "{{ item.ip }} {{ item.name }}.{{ sno_cluster_name }}.{{ sno_base_domain }} {{ item.name }}"
+      loop: "{{ sno_workers }}"
+      loop_control:
+        label: "{{ item.name }}"
+      # HAProxy resolves server hostnames only when it (re)loads.
+      notify:
+        - Restart dnsmasq
+        - Reload haproxy
+
+    # helper_node.sh only knows the masters. Routers follow the worker role,
+    # so a joined worker can take one over; without a backend line its
+    # ingress traffic would have nowhere to go. A worker without a router just
+    # fails the health check and stays out of rotation.
+    - name: Add the workers to the HAProxy ingress backends
+      ansible.builtin.lineinfile:
+        path: /etc/haproxy/haproxy.cfg
+        insertafter: '^\s+server {{ sno_masters[-1].name | regex_escape }} .*:{{ item.0 }} '
+        regexp: '^\s+server {{ item.1.name | regex_escape }} .*:{{ item.0 }} '
+        line: "  server {{ item.1.name }} {{ item.1.name }}.{{ sno_cluster_name }}.{{ sno_base_domain }}:{{ item.0 }} check inter 1s"
+      loop: "{{ ['443', '80'] | product(sno_workers) | list }}"
+      loop_control:
+        label: "{{ item.1.name }}:{{ item.0 }}"
+      when: sno_worker_haproxy_ingress | bool
+      notify: Reload haproxy
 
   handlers:
     - name: Restart dnsmasq
       ansible.builtin.systemd_service:
         name: dnsmasq
         state: restarted
+
+    - name: Reload haproxy
+      ansible.builtin.systemd_service:
+        name: haproxy
+        state: reloaded
 
 - name: SNO add worker - node ISO
   hosts: localhost
@@ -87,37 +143,91 @@
   environment:
     KUBECONFIG: "{{ sno_manifests_dir }}/auth/kubeconfig"
   tasks:
-    - name: Create the worker asset directory
+    # Each worker gets its own directory. A worker created before that (its
+    # assets directly in sno_worker_dir) gets a new ISO here and its domain is
+    # replaced once because the ISO path changed; it keeps its root volume and
+    # boots from disk, so that costs a reboot, not a reinstall.
+    - name: Create the worker asset directories
       ansible.builtin.file:
-        path: "{{ sno_worker_dir }}"
+        path: "{{ sno_worker_dir }}/{{ item.name }}"
         state: directory
         mode: '0755'
+      loop: "{{ sno_workers }}"
+      loop_control:
+        label: "{{ item.name }}"
 
     - name: Render nodes-config.yaml
       ansible.builtin.template:
         src: templates/nodes-config.yaml.j2
-        dest: "{{ sno_worker_dir }}/nodes-config.yaml"
+        dest: "{{ sno_worker_dir }}/{{ item.name }}/nodes-config.yaml"
         mode: '0644'
-      notify: Remove stale node ISO
+      vars:
+        _sno_worker: "{{ item }}"
+      loop: "{{ sno_workers }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: _sno_nodes_config
 
-    - name: Flush handlers before creating the node ISO
-      ansible.builtin.meta: flush_handlers
+    # An ISO is reused only if it was built from the nodes-config.yaml that is
+    # there now. Comparing against a copy taken at build time, rather than
+    # trusting this run's "changed", also catches a config that changed in
+    # an earlier run that failed before its ISO was rebuilt. Per worker, so
+    # changing one worker's config does not rebuild the others.
+    - name: Read the config each node ISO was built from
+      ansible.builtin.stat:
+        path: "{{ sno_worker_dir }}/{{ item.name }}/node.x86_64.iso.nodes-config.yaml"
+        checksum_algorithm: sha1   # what the template result reports
+      loop: "{{ sno_workers }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: _sno_iso_config
 
-    - name: Create the node ISO (oc adm node-image create)
+    # The record goes first: if the run stops after the rebuild but before
+    # the new record is written, there is no record at all and the next run
+    # rebuilds again, instead of pairing the new ISO with the old record.
+    - name: Remove node ISOs built from a different config, record first
+      ansible.builtin.file:
+        path: "{{ sno_worker_dir }}/{{ item.0 }}/{{ item.1 }}"
+        state: absent
+      loop: "{{ _sno_stale_isos | product(['node.x86_64.iso.nodes-config.yaml', 'node.x86_64.iso']) | list }}"
+      loop_control:
+        label: "{{ item.0 }}/{{ item.1 }}"
+      vars:
+        # Workers whose record is missing or differs from nodes-config.yaml.
+        _sno_stale_isos: >-
+          {% set ns = namespace(out=[]) -%}
+          {% for _cfg, _rec in _sno_nodes_config.results | zip(_sno_iso_config.results) -%}
+            {% if not _rec.stat.exists or _rec.stat.checksum != (_cfg.checksum | default('')) -%}
+              {% set ns.out = ns.out + [_cfg.item.name] -%}
+            {% endif -%}
+          {% endfor -%}
+          {{ ns.out }}
+
+    - name: Create the node ISOs (oc adm node-image create)
       ansible.builtin.command:
         cmd: >-
           {{ sno_tf_dir }}/oc adm node-image create
-          --dir {{ sno_worker_dir }}
-          --registry-config {{ _sno_effective_pull_secret | default(sno_mirror_dir ~ '/containers/auth.json') }}
+          --dir {{ sno_worker_dir }}/{{ item.name }}
+          --registry-config {{ _registry_config }}
           --report
-        creates: "{{ sno_worker_dir }}/node.x86_64.iso"
+        creates: "{{ sno_worker_dir }}/{{ item.name }}/node.x86_64.iso"
+      vars:
+        _registry_config: >-
+          {{ _sno_effective_pull_secret
+             | default(sno_mirror_dir ~ '/containers/auth.json' if (sno_disconnected | bool) else sno_pull_secret_path) }}
+      loop: "{{ sno_workers }}"
+      loop_control:
+        label: "{{ item.name }}"
       register: _sno_node_image
 
-  handlers:
-    - name: Remove stale node ISO
-      ansible.builtin.file:
-        path: "{{ sno_worker_dir }}/node.x86_64.iso"
-        state: absent
+    - name: Record the config each node ISO was built from
+      ansible.builtin.copy:
+        src: "{{ sno_worker_dir }}/{{ item.name }}/nodes-config.yaml"
+        dest: "{{ sno_worker_dir }}/{{ item.name }}/node.x86_64.iso.nodes-config.yaml"
+        mode: '0644'
+      loop: "{{ sno_workers }}"
+      loop_control:
+        label: "{{ item.name }}"
 
 - name: SNO add worker - VM
   hosts: localhost
@@ -126,24 +236,29 @@
     - vars.yml
   tags: vm
   tasks:
-    - name: Generate the worker OpenTofu manifest
+    - name: Generate the worker OpenTofu manifests
       ansible.builtin.template:
         src: templates/worker.tf.j2
-        dest: "{{ sno_tf_dir }}/{{ sno_prefix }}_{{ sno_worker_name }}.tf"
+        dest: "{{ sno_tf_dir }}/{{ sno_prefix }}_{{ item.name }}.tf"
         mode: '0644'
+      vars:
+        _sno_worker: "{{ item }}"
+      loop: "{{ sno_workers }}"
+      loop_control:
+        label: "{{ item.name }}"
 
-    # 02 removes the master domain from the state before every apply, so a
-    # targeted apply keeps this run from touching (or recreating) it.
-    - name: OpenTofu apply (worker VM only)
+    # 02 removes the master domains from the state before every apply, so a
+    # targeted apply keeps this run from touching (or recreating) them.
+    - name: OpenTofu apply (worker VMs only)
       ansible.builtin.command:
         cmd: >-
           tofu apply -auto-approve -input=false
-          -target=libvirt_domain.{{ sno_prefix }}_{{ sno_worker_name }}
+          {% for _w in sno_workers %}-target=libvirt_domain.{{ sno_prefix }}_{{ _w.name }} {% endfor %}
         chdir: "{{ sno_tf_dir }}"
       register: _sno_worker_apply
-      changed_when: "'Apply complete!' in _sno_worker_apply.stdout"
+      changed_when: "'Apply complete!' in _sno_worker_apply.stdout and 'Resources: 0 added, 0 changed, 0 destroyed' not in _sno_worker_apply.stdout"
 
-# §5.10: client CSRs first, then the serving CSRs, until the node is Ready.
+# §5.10: client CSRs first, then the serving CSRs, until each node is Ready.
 # Off by default so the approval can be done (and observed) by hand.
 - name: SNO add worker - CSR approval
   hosts: localhost
@@ -154,15 +269,15 @@
   environment:
     KUBECONFIG: "{{ sno_manifests_dir }}/auth/kubeconfig"
   tasks:
-    - name: Approve pending CSRs until the worker is Ready with a serving cert
+    - name: Approve pending CSRs until each worker is Ready with a serving cert
       ansible.builtin.shell:
         cmd: >-
           set -o pipefail;
           {{ sno_tf_dir }}/oc get csr -o go-template="$TPL"
           | xargs --no-run-if-empty {{ sno_tf_dir }}/oc adm certificate approve >/dev/null;
-          READY=$({{ sno_tf_dir }}/oc get node {{ sno_worker_name }}.{{ sno_cluster_name }}.{{ sno_base_domain }}
+          READY=$({{ sno_tf_dir }}/oc get node {{ item.name }}.{{ sno_cluster_name }}.{{ sno_base_domain }}
           -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true);
-          SERVING=$({{ sno_tf_dir }}/oc get --raw "/api/v1/nodes/{{ sno_worker_name }}.{{ sno_cluster_name }}.{{ sno_base_domain }}/proxy/healthz"
+          SERVING=$({{ sno_tf_dir }}/oc get --raw "/api/v1/nodes/{{ item.name }}.{{ sno_cluster_name }}.{{ sno_base_domain }}/proxy/healthz"
           2>/dev/null || true);
           printf '%s:%s\n' "$READY" "$SERVING"
         executable: /bin/bash
@@ -174,4 +289,7 @@
       retries: 120
       delay: 30
       changed_when: true
+      loop: "{{ sno_workers }}"
+      loop_control:
+        label: "{{ item.name }}"
       when: sno_worker_approve_csrs | bool
