@@ -20,6 +20,10 @@ case "$args" in
     [ -n "$dir" ] || { echo 'error: --dir is required' >&2; exit 1; }
     : > "$dir/node.x86_64.iso"
     echo "Generated ISO at $dir/node.x86_64.iso" ;;
+  "get clustercatalogs -o name")
+    # The three defaults a 5.x cluster creates (no redhat-marketplace).
+    printf 'clustercatalog.olm.operatorframework.io/%s\n' \
+      openshift-certified-operators openshift-community-operators openshift-redhat-operators ;;
   "get csr"*)
     : ;;
   "adm certificate approve"*)
