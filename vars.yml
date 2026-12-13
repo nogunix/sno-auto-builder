@@ -247,8 +247,8 @@ sno_installer_url: "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients
 # of the release payload) and fails with `exec: "oc": executable file not
 # found in $PATH` without it. 01 fetches the matching client next to the
 # installer and puts sno_tf_dir first on PATH for that step, so the host needs
-# no oc of its own. 06-add-worker.yml downloads the same tarball when
-# sno_tf_dir has no oc yet.
+# no oc of its own. 05-baremetal-day2.yml and 06-add-worker.yml download the
+# same tarball when sno_tf_dir has no oc yet.
 sno_client_url: "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/{{ sno_cluster_version }}/openshift-client-linux.tar.gz"
 sno_manifests_dir: "{{ sno_tf_dir }}/generated/{{ sno_cluster_name }}"
 

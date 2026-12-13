@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Mock `oc` for test/mock-run.sh's 06-add-worker.yml and 07-openshift-ai.yml
-# phases (also shipped as the `oc` in the fake client tarball, which is what
+# Mock `oc` for test/mock-run.sh's 05-baremetal-day2.yml, 06-add-worker.yml
+# and 07-openshift-ai.yml phases (also shipped as the `oc` in the fake client tarball, which is what
 # 06 runs from sno_tf_dir). Answers each query with the value a healthy
 # cluster reports, so every wait/assert passes on the first try. Knobs:
 #   MOCK_OC_OCP_VERSION  ClusterVersion to report (default 4.20.42)
@@ -38,6 +38,26 @@ case "$args" in
   "apply -f -"*)
     cat >/dev/null
     echo 'resource/mock configured' ;;
+  "apply -f "*)
+    # Named files (05 applies oc-mirror's manifests by name). Report each.
+    for f in "$@"; do
+      case "$f" in apply|-f) ;; *) echo "${f##*/} created" ;; esac
+    done ;;
+  "create configmap registry-cas"*"--dry-run=client"*)
+    printf 'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: registry-cas\n' ;;
+  "get imagedigestmirrorset"*)
+    printf 'quay.io/openshift-release-dev/ocp-release\nregistry.redhat.io/redhat\n' ;;
+  "get imagetagmirrorset"*)
+    printf 'registry.redhat.io/redhat\nregistry.redhat.io/rhel9\n' ;;
+  "get catalogsource -n openshift-marketplace -o name"*)
+    echo 'catalogsource.operators.coreos.com/cs-redhat-operator-index-v4-20' ;;
+  "get catalogsource -n openshift-marketplace"*)
+    echo 'cs-redhat-operator-index-v4-20=READY' ;;
+  "get csv -n openshift-nmstate"*)
+    echo 'kubernetes-nmstate-operator.4.20.0 Succeeded' ;;
+  "debug node/"*)
+    echo '192.168.31.5 via 192.168.30.1 dev storage0 src 192.168.30.10'
+    echo 'sdb  5G iscsi LIO-ORG lun0' ;;
   "get oauth cluster"*)
     printf '%s' "${MOCK_OC_IDPS:-}" ;;
   "patch "*)

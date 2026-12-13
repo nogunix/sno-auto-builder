@@ -54,7 +54,7 @@
 
     - name: Download the matching oc client
       ansible.builtin.get_url:
-        url: "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/{{ sno_cluster_version }}/openshift-client-linux.tar.gz"
+        url: "{{ sno_client_url }}"
         dest: "{{ sno_tf_dir }}/openshift-client-linux.tar.gz"
         mode: '0644'
       when: not _sno_oc_bin.stat.exists
