@@ -557,6 +557,63 @@ else
   echo "!! 01 (disconnected) failed — see $WORKDIR/disc.log" >&2; rc=1
 fi
 
+# --- 02 with sno_disconnected: post-install settings on the bastion ---------
+# tasks/post-install-disconnected.yml runs `oc` as the bastion user over SSH,
+# where neither the mock PATH nor MOCK_LOG reaches. A wrapper in
+# /usr/local/bin (on the login PATH, like the real oc) points at the shim and
+# its log. Needs the sshd stand-in; skipped on the --limit localhost fallback.
+if [ ${#LIMIT_ARGS[@]} -eq 0 ]; then
+  # %q: the paths become shell literals, so a checkout under a path with
+  # spaces still works.
+  printf '#!/bin/sh\nMOCK_LOG=%q exec %q "$@"\n' "$MOCK_LOG" "$REPO_ROOT/test/mock-bin/oc" \
+    > /usr/local/bin/oc
+  chmod 0755 /usr/local/bin/oc
+  chmod 0666 "$MOCK_LOG"
+  # What a run with sno_mirror_operators leaves besides the IDMS. updateService
+  # must never be applied (it needs the OSUS operator).
+  for f in itms-oc-mirror.yaml signature-configmap.yaml cs-redhat-operator-index-v5-0.yaml \
+           cc-redhat-operator-index-v5-0.yaml updateService.yaml; do
+    echo "# fake $f" > "$DISC/mirror/working-dir/cluster-resources/$f"
+  done
+  DISC02_ARGS=()
+  for a in "${DISC_ARGS[@]}"; do
+    [ "$a" = "--limit" ] || [ "$a" = "localhost" ] || DISC02_ARGS+=("$a")
+  done
+
+  echo "==> 02-create-sno-cluster.yml with sno_disconnected=true"
+  start=$(wc -l < "$MOCK_LOG")
+  if ansible-playbook "${DISC02_ARGS[@]}" -e sno_mirror_apply_cluster_resources=true \
+       "$REPO_ROOT/02-create-sno-cluster.yml" >"$WORKDIR/disc02.log" 2>&1; then
+    calls=$(tail -n +"$((start + 1))" "$MOCK_LOG" | sed -n 's/^\[mock-oc\] //p')
+    ok=1
+    for c in openshift-redhat-operators openshift-certified-operators openshift-community-operators; do
+      grep -q "^patch clustercatalog $c .*Unavailable" <<<"$calls" \
+        || { echo "!! $c was not made Unavailable" >&2; ok=0; }
+    done
+    if grep -q 'clustercatalog openshift-redhat-marketplace' <<<"$calls"; then
+      echo "!! patched a ClusterCatalog the cluster does not have" >&2; ok=0
+    fi
+    # Mirror sets first, then the signature ConfigMap, then the catalogs (cc-
+    # and cs- in sort order; OLM v0 and v1 do not depend on each other).
+    order=$(sed -n 's|^apply -f .*/cluster-resources/||p' <<<"$calls" | tr '\n' ' ')
+    [ "$order" = "idms-oc-mirror.yaml itms-oc-mirror.yaml signature-configmap.yaml cc-redhat-operator-index-v5-0.yaml cs-redhat-operator-index-v5-0.yaml " ] \
+      || { echo "!! cluster resources applied in the wrong order or set: $order" >&2; ok=0; }
+    grep -q '^wait -f .*cs-redhat-operator-index-v5-0.yaml .*READY' <<<"$calls" \
+      || { echo "!! no CatalogSource READY wait" >&2; ok=0; }
+    grep -q '^wait -f .*cc-redhat-operator-index-v5-0.yaml .*Serving' <<<"$calls" \
+      || { echo "!! no ClusterCatalog Serving wait" >&2; ok=0; }
+    if [ "$ok" = 1 ]; then
+      echo "    defaults Unavailable, mirror resources applied in order, catalogs waited on"
+    else
+      rc=1
+    fi
+  else
+    echo "!! 02 (disconnected) failed — see $WORKDIR/disc02.log" >&2; rc=1
+  fi
+else
+  echo "==> 02 with sno_disconnected: skipped (needs the sshd bastion stand-in)"
+fi
+
 echo "==> negative: the registry has no release tags after the mirror"
 if MOCK_OC_MIRROR_NO_TAGS=1 ansible-playbook "${DISC_ARGS[@]}" \
      "$REPO_ROOT/01-infra-bastion.yml" >"$WORKDIR/disc-notags.log" 2>&1; then
