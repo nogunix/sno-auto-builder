@@ -391,10 +391,13 @@ else
 fi
 
 echo "==> negative: 05 on the single layout"
+# Only the layout is wrong: disconnected and topology satisfy the assert, so
+# the failure can come from the layout condition alone.
 if ansible-playbook -i "$REPO_ROOT/test/inventory" --limit localhost "${OVERRIDES[@]}" \
+     -e sno_master_layout=single -e sno_disconnected=true -e sno_topology=sno \
      "$REPO_ROOT/05-baremetal-day2.yml" >"$WORKDIR/day2-layout.log" 2>&1; then
   echo "!! expected 05 to refuse sno_master_layout=single" >&2; rc=1
-elif grep -q 'needs sno_master_layout=baremetal' "$WORKDIR/day2-layout.log"; then
+elif grep -q "sno_master_layout == 'baremetal'" "$WORKDIR/day2-layout.log"; then
   echo "    refused by the layout assert, as expected"
 else
   echo "!! 05 failed elsewhere — see $WORKDIR/day2-layout.log" >&2; rc=1
