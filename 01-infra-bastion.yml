@@ -251,6 +251,48 @@
       register: tf_init
       changed_when: "'has been successfully initialized' in tf_init.stdout"
 
+    # A failed apply can leave the bastion domain *defined* in libvirt but
+    # absent from the state (seen on a fresh EC2 host: define succeeded, the
+    # start failed on an unreadable disk). Every later apply then dies with
+    # "domain 'sno01_bastion0' already exists". Unlike 02's masters, a bastion
+    # the state *does* track must never be touched — re-running 01 is
+    # documented as safe — so this only removes an untracked one, and only
+    # when `tofu state list` itself succeeded: a failed listing must not read
+    # as "not in state" and take a working bastion down.
+    - name: List the resources in the OpenTofu state
+      ansible.builtin.command:
+        cmd: tofu state list
+        chdir: "{{ sno_tf_dir }}"
+      register: _sno_tf_state_list
+      changed_when: false
+      failed_when: false
+
+    - name: Check whether the bastion domain exists in libvirt
+      ansible.builtin.command:
+        cmd: virsh -c qemu:///system dominfo {{ sno_prefix }}_bastion0
+      register: _sno_bastion_dominfo
+      changed_when: false
+      failed_when: false
+
+    - name: Remove a bastion domain left behind by a failed apply
+      when:
+        - _sno_tf_state_list.rc == 0
+        - ('libvirt_domain.' ~ sno_prefix ~ '_bastion0') not in _sno_tf_state_list.stdout_lines
+        - _sno_bastion_dominfo.rc == 0
+      block:
+        # destroy first: undefine on a running domain only makes it transient
+        # (same trap as 02's masters). Fails harmlessly if it is shut off.
+        - name: Stop the untracked bastion domain
+          ansible.builtin.command:
+            cmd: virsh -c qemu:///system destroy {{ sno_prefix }}_bastion0
+          failed_when: false
+          changed_when: false
+
+        - name: Undefine the untracked bastion domain
+          ansible.builtin.command:
+            cmd: virsh -c qemu:///system undefine --nvram {{ sno_prefix }}_bastion0
+          changed_when: true
+
     - name: OpenTofu apply (pool, networks, bastion VM)
       ansible.builtin.command:
         cmd: tofu apply -auto-approve -input=false

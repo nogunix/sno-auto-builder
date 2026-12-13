@@ -63,7 +63,7 @@ ansible-playbook 99-aws-destroy-host.yml
 
 ### 既存フロー側で気付いたが今回は直していないもの
 
-- **01 の途中失敗後の再実行**: bastion ドメインの定義後に起動で失敗すると、ドメインは libvirt に残るが tofu state には入らず、次の apply が `domain 'sno01_bastion0' already exists` で失敗する。`99-destroy-all.yml` で掃除してから再実行すれば回復する。02 には master 用の同種の対策 (`virsh destroy` / `undefine`) があるが、01 の bastion にはない。
+- **01 の途中失敗後の再実行**: bastion ドメインの定義後に起動で失敗すると、ドメインは libvirt に残るが tofu state には入らず、次の apply が `domain 'sno01_bastion0' already exists` で失敗する。`99-destroy-all.yml` で掃除してから再実行すれば回復する。02 には master 用の同種の対策 (`virsh destroy` / `undefine`) があるが、01 の bastion にはない。→ **後続の PR で修正済み** (state に無い bastion ドメインだけを 01 が削除する)
 
 ---
 

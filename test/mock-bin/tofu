@@ -23,6 +23,18 @@ case "${1:-}" in
     echo 'Destroy complete! Resources: 4 destroyed.'
     ;;
   state)
+    if [ "${2:-}" = "list" ]; then
+      # Newline-separated addresses from MOCK_TOFU_STATE (empty = fresh state,
+      # which real tofu reports as empty output and exit 0).
+      # MOCK_TOFU_STATE_LIST_RC makes the listing fail (e.g. a locked or
+      # unreadable state), which must never be read as "not tracked".
+      if [ "${MOCK_TOFU_STATE_LIST_RC:-0}" != "0" ]; then
+        echo 'Error: Error acquiring the state lock' >&2
+        exit "$MOCK_TOFU_STATE_LIST_RC"
+      fi
+      [ -n "${MOCK_TOFU_STATE:-}" ] && printf '%s\n' "$MOCK_TOFU_STATE"
+      exit 0
+    fi
     # `tofu state rm ...` on a fresh state: the playbooks wrap this in
     # failed_when:false, so a non-zero exit is the realistic path.
     echo "Invalid target \"${3:-}\"" >&2
