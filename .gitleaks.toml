@@ -1,0 +1,12 @@
+# Allowlist for Red Hat InfoSec's leak scanning (PwnedAlert / rh-pre-commit).
+# Only the top-level [allowlist] is read; keep it valid TOML, or the whole
+# file is ignored.
+[allowlist]
+description = "Test fixtures that only look like secrets"
+regexes = [
+  # test/mock-bin/htpasswd used to print this fixed, bcrypt-shaped placeholder
+  # (no password behind it). It is gone from the tree but stays in history.
+  # Matched on the made-up value itself: the file escapes the dollars for
+  # bash (\$2y\$05\$...), so a regex anchored on "$2y$" would miss it.
+  '''mockmockmockmockmockmuJ1bdx0b2WkQeNfnZ5KxS2QWZ8xM6F7C''',
+]
