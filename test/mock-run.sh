@@ -53,7 +53,11 @@ test/mock-run.sh refuses to run here.
 02-create-sno-cluster.yml appends to /etc/hosts and the bastion plays create a
 local user, so this is meant for a throwaway container or a CI runner. Run it as:
 
-  podman run --rm -v "$PWD":/repo:Z -w /repo fedora:44 ./test/mock-run.sh
+  podman run --rm -v "$PWD":/repo:Z -w /repo fedora:44 bash -c \
+    'dnf install -y ansible-core tar openssh-server openssh-clients sshpass && \
+     ansible-galaxy collection install -r requirements.yml && ./test/mock-run.sh'
+
+(openssh-clients is required: 01 and 00 run ssh-keygen.)
 
 or pass --force if this host really is disposable.
 REFUSE
@@ -136,7 +140,9 @@ if setup_sshd; then
 else
   echo "==> no usable sshd; skipping the bastion plays"
   LIMIT_ARGS=(--limit localhost)
-  # `wait_for port: 22` still has to succeed, so park a bare listener there.
+  # `wait_for port: 22` still has to succeed, so park a listener there. It
+  # sends an SSH banner because 00-aws-host.yml waits with
+  # search_regex: OpenSSH; a silent socket would stall it for 10 minutes.
   if [ "$(id -u)" = "0" ]; then
     python3 -c "
 import socket
@@ -144,7 +150,10 @@ s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(('0.0.0.0', 22)); s.listen(16)
 while True:
-    try: s.accept()[0].close()
+    try:
+        c = s.accept()[0]
+        c.sendall(b'SSH-2.0-OpenSSH_9.9 mock\\r\\n')
+        c.close()
     except OSError: pass
 " &
     echo $! > "$WORKDIR/listener.pid"
@@ -298,6 +307,107 @@ elif grep -q 'The bastion has no management IP' "$WORKDIR/negative.log"; then
 else
   echo "!! 01 failed, but not at the bastion-IP assert — see $WORKDIR/negative.log" >&2
   rc=1
+fi
+
+# --- 00-aws-host.yml (workstation play) and 99-aws-destroy-host.yml ---------
+# The tofu shim answers `output -json` with 127.0.0.1, so 00's wait_for meets
+# the port-22 listener above. Its second play configures a real EC2 instance
+# (dnf, /dev/kvm, libvirt sockets) and is out of reach here; --limit keeps the
+# host it add_host-s out of the run.
+AWS_DIR="$WORKDIR/aws"
+AWS_SECRET="$WORKDIR/aws-pull-secret.json"
+echo '{"auths":{"quay.io":{"auth":"ZmFrZTpmYWtl"},"registry.redhat.io":{"auth":"ZmFrZTpmYWtl"}}}' \
+  > "$AWS_SECRET"
+AWS_ARGS=(-i "$REPO_ROOT/test/inventory" --limit localhost
+  -e "sno_aws_dir=$AWS_DIR" -e '{"sno_aws_allowed_cidrs": ["192.0.2.1/32"]}')
+
+echo "==> 00-aws-host.yml: workstation play"
+if ansible-playbook "${AWS_ARGS[@]}" -e "sno_pull_secret_path=$AWS_SECRET" \
+     "$REPO_ROOT/00-aws-host.yml" >"$WORKDIR/aws-00.log" 2>&1; then
+  for f in host.tf ssh_config id_ed25519 id_ed25519.pub; do
+    [ -f "$AWS_DIR/$f" ] || { echo "!! 00 did not write $AWS_DIR/$f" >&2; rc=1; }
+  done
+  grep -q '"192.0.2.1/32"' "$AWS_DIR/host.tf" \
+    || { echo "!! host.tf does not carry sno_aws_allowed_cidrs" >&2; rc=1; }
+  echo "    rendered host.tf, SSH key and ssh_config"
+else
+  echo "!! 00-aws-host.yml failed — see $WORKDIR/aws-00.log" >&2; rc=1
+fi
+
+echo "==> negative: 00 with a pull secret that cannot pull the payload"
+applies_before=$(grep -c 'mock-tofu\] argv: apply' "$MOCK_LOG" || true)
+if ansible-playbook "${AWS_ARGS[@]}" \
+     "$REPO_ROOT/00-aws-host.yml" >"$WORKDIR/aws-00-secret.log" 2>&1; then
+  echo "!! expected 00 to reject the fake.example.com-only pull secret" >&2; rc=1
+elif grep -q 'Assert the pull secret can pull the release payload' "$WORKDIR/aws-00-secret.log" \
+     && [ "$(grep -c 'mock-tofu\] argv: apply' "$MOCK_LOG" || true)" -eq "$applies_before" ]; then
+  echo "    stopped before tofu apply, as expected"
+else
+  echo "!! 00 failed elsewhere — see $WORKDIR/aws-00-secret.log" >&2; rc=1
+fi
+
+echo "==> negative: 99-aws with state but no host.tf keeps everything"
+echo '{"version": 4, "resources": [{"type": "aws_instance", "name": "host"}]}' \
+  > "$AWS_DIR/terraform.tfstate"
+# Tolerant moves: if 00 failed above there is no host.tf, and set -e must not
+# abort the phases that follow.
+mv "$AWS_DIR/host.tf" "$AWS_DIR/host.tf.bak" 2>/dev/null || true
+if ansible-playbook "${AWS_ARGS[@]}" "$REPO_ROOT/99-aws-destroy-host.yml" \
+     >"$WORKDIR/aws-99-guard.log" 2>&1; then
+  echo "!! expected 99-aws to refuse without host.tf" >&2; rc=1
+elif [ -f "$AWS_DIR/terraform.tfstate" ] && grep -q 'host.tf is' "$WORKDIR/aws-99-guard.log"; then
+  echo "    refused and kept the state, as expected"
+else
+  echo "!! 99-aws failed elsewhere or removed the state — see $WORKDIR/aws-99-guard.log" >&2; rc=1
+fi
+mv "$AWS_DIR/host.tf.bak" "$AWS_DIR/host.tf" 2>/dev/null || true
+
+echo "==> 99-aws-destroy-host.yml"
+if ansible-playbook "${AWS_ARGS[@]}" "$REPO_ROOT/99-aws-destroy-host.yml" \
+     >"$WORKDIR/aws-99.log" 2>&1 && [ ! -e "$AWS_DIR" ]; then
+  echo "    destroyed and removed $AWS_DIR"
+else
+  echo "!! 99-aws failed or left $AWS_DIR — see $WORKDIR/aws-99.log" >&2; rc=1
+fi
+
+echo "==> 99-aws-destroy-host.yml again: nothing to destroy"
+ansible-playbook "${AWS_ARGS[@]}" "$REPO_ROOT/99-aws-destroy-host.yml" \
+  >"$WORKDIR/aws-99-noop.log" 2>&1 \
+  || { echo "!! 99-aws failed with nothing to destroy — see $WORKDIR/aws-99-noop.log" >&2; rc=1; }
+
+# --- 07-openshift-ai.yml against a mocked oc --------------------------------
+# test/mock-bin/oc answers every query with a healthy RHOAI install's value.
+RHOAI_ARGS=(-i "$REPO_ROOT/test/inventory" --limit localhost "${OVERRIDES[@]}"
+  -e sno_rhoai_enabled=true -e sno_rhoai_admin_password=mock-Passw0rd)
+oauth_patches() { grep -c 'mock-oc\] patch oauth cluster' "$MOCK_LOG" || true; }
+
+echo "==> 07-openshift-ai.yml: fresh cluster"
+before=$(oauth_patches)
+if ansible-playbook "${RHOAI_ARGS[@]}" "$REPO_ROOT/07-openshift-ai.yml" \
+     >"$WORKDIR/rhoai.log" 2>&1 && [ "$(oauth_patches)" -eq $((before + 1)) ]; then
+  echo "    completed and added the htpasswd provider"
+else
+  echo "!! 07 failed or did not patch the OAuth config — see $WORKDIR/rhoai.log" >&2; rc=1
+fi
+
+echo "==> 07-openshift-ai.yml: provider already configured"
+before=$(oauth_patches)
+if MOCK_OC_IDPS="corp-ldap sno-htpasswd" ansible-playbook "${RHOAI_ARGS[@]}" \
+     "$REPO_ROOT/07-openshift-ai.yml" >"$WORKDIR/rhoai-rerun.log" 2>&1 \
+     && [ "$(oauth_patches)" -eq "$before" ]; then
+  echo "    left the OAuth config alone, as expected"
+else
+  echo "!! 07 re-run failed or patched OAuth again — see $WORKDIR/rhoai-rerun.log" >&2; rc=1
+fi
+
+echo "==> negative: 07 on an OCP release RHOAI does not support"
+if MOCK_OC_OCP_VERSION=5.0.4 ansible-playbook "${RHOAI_ARGS[@]}" \
+     "$REPO_ROOT/07-openshift-ai.yml" >"$WORKDIR/rhoai-version.log" 2>&1; then
+  echo "!! expected 07 to reject OCP 5.0.4" >&2; rc=1
+elif grep -q 'is not in sno_rhoai_supported_ocp' "$WORKDIR/rhoai-version.log"; then
+  echo "    rejected by the version assert, as expected"
+else
+  echo "!! 07 failed elsewhere — see $WORKDIR/rhoai-version.log" >&2; rc=1
 fi
 
 echo "==> mocked commands invoked:"

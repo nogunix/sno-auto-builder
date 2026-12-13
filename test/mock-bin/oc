@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Mock `oc` for test/mock-run.sh's 07-openshift-ai.yml phase. Answers each
+# query 07 makes with the value a healthy RHOAI install reports, so every
+# wait/assert passes on the first try. Knobs:
+#   MOCK_OC_OCP_VERSION  ClusterVersion to report (default 4.20.42)
+#   MOCK_OC_IDPS         names of the identity providers already configured
+set -u
+echo "[mock-oc] $*" >> "${MOCK_LOG:-/dev/null}"
+args="$*"
+
+case "$args" in
+  "get clusterversion version"*)
+    printf '%s' "${MOCK_OC_OCP_VERSION:-4.20.42}" ;;
+  "get nodes"*capacity*)
+    echo '16 65838036Ki' ;;
+  "create secret generic"*"--dry-run=client"*)
+    cat >/dev/null
+    printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: htpass-secret\n' ;;
+  "apply -f -"*)
+    cat >/dev/null
+    echo 'resource/mock configured' ;;
+  "get oauth cluster"*)
+    printf '%s' "${MOCK_OC_IDPS:-}" ;;
+  "patch "*)
+    echo 'patched' ;;
+  "adm policy add-cluster-role-to-user"*)
+    echo "clusterrole.rbac.authorization.k8s.io/cluster-admin added: \"${*: -1}\"" ;;
+  "adm groups new"*|"adm groups add-users"*)
+    echo 'group.user.openshift.io/mock updated' ;;
+  "wait "*)
+    echo 'condition met' ;;
+  "get csv -n openshift-storage"*)
+    echo 'lvms-operator.v4.20.0 Succeeded' ;;
+  "get csv -n redhat-ods-operator"*)
+    echo 'rhods-operator.3.4.0 Succeeded' ;;
+  "get lvmcluster"*)
+    printf 'Ready' ;;
+  "get storageclass"*)
+    printf 'true' ;;
+  "rollout status"*|"rollout restart"*)
+    echo 'successfully rolled out' ;;
+  "delete job"*)
+    : ;;
+  "get packagemanifest rhods-operator"*)
+    printf 'fast stable stable-3.4' ;;
+  "get datasciencecluster default-dsc -o json")
+    echo '{"status": {"phase": "Ready"}}' ;;
+  "get datasciencecluster default-dsc"*)
+    printf 'Ready' ;;
+  "get route -A"*)
+    echo 'redhat-ods-applications rhods-dashboard-redhat-ods-applications.apps.ocp4.example.com' ;;
+  *)
+    echo "[mock-oc] unhandled: $args" >&2
+    exit 64 ;;
+esac

@@ -41,15 +41,32 @@ class CallbackModule(CallbackBase):
         self._output_path = os.environ.get("ANSIBLE_COVERAGE_OUTPUT", "coverage.xml")
 
     def v2_playbook_on_start(self, playbook):
-        self._project_root = os.path.dirname(os.path.abspath(playbook._file_name))
+        # The repo root, not the playbook's directory: a playbook under test/
+        # would otherwise make the scan miss every real playbook.
+        path = os.path.dirname(os.path.abspath(playbook._file_name))
+        while not os.path.exists(os.path.join(path, "vars.yml")):
+            parent = os.path.dirname(path)
+            if parent == path:
+                path = os.path.dirname(os.path.abspath(playbook._file_name))
+                break
+            path = parent
+        self._project_root = path
 
+    # A task counts as covered only once it has *run* on some host: ok,
+    # changed or failed (failed_when/ignore_errors included). Counting the
+    # task-start event instead also credited tasks that every run skipped —
+    # which made the whole disconnected path, imported by 01 under
+    # `when: sno_disconnected`, look covered without ever executing.
+    def v2_runner_on_ok(self, result):
+        self._record(result._task)
+
+    def v2_runner_on_failed(self, result, ignore_errors=False):
+        self._record(result._task)
+
+    # meta tasks (end_play, flush_handlers, ...) produce no runner result.
     def v2_playbook_on_task_start(self, task, is_conditional):
-        self._record(task)
-
-    # Handlers get their own callback; without this they are counted in the
-    # denominator but can never be marked as run.
-    def v2_playbook_on_handler_task_start(self, task):
-        self._record(task)
+        if task.action in ("meta", "ansible.builtin.meta"):
+            self._record(task)
 
     def _record(self, task):
         path_str = task.get_path()
@@ -73,40 +90,95 @@ class CallbackModule(CallbackBase):
     # Task-line scanner
     # ------------------------------------------------------------------
 
+    # What counts as product code: the playbooks at the repo root (minus the
+    # test-*.yml harnesses, which would otherwise score themselves) and the
+    # task files under tasks/ that they import. Everything under test/ and
+    # .github/ is harness, and verify/ holds vars files only.
     def _scan_task_lines(self) -> dict[str, list[int]]:
         result: dict[str, list[int]] = {}
-        skip_dirs = {".git", "__pycache__", ".tox", "node_modules", ".github"}
-        for root, dirs, files in os.walk(self._project_root):
-            dirs[:] = [d for d in dirs if d not in skip_dirs]
-            for fname in sorted(files):
-                if not fname.endswith((".yml", ".yaml")) or fname.startswith("."):
-                    continue
-                fpath = os.path.join(root, fname)
-                lines = self._task_lines_in(fpath)
-                if lines:
-                    result[fpath] = lines
+        root = self._project_root
+        candidates = []
+        for fname in sorted(os.listdir(root)):
+            if fname.endswith((".yml", ".yaml")) and not fname.startswith((".", "test-")):
+                candidates.append((os.path.join(root, fname), "playbook"))
+        tasks_dir = os.path.join(root, "tasks")
+        if os.path.isdir(tasks_dir):
+            for dirpath, _dirs, files in os.walk(tasks_dir):
+                for fname in sorted(files):
+                    if fname.endswith((".yml", ".yaml")):
+                        candidates.append((os.path.join(dirpath, fname), "tasks"))
+        for fpath, kind in candidates:
+            lines = self._task_lines_in(fpath, kind)
+            if lines:
+                result[fpath] = lines
         return result
 
-    @staticmethod
-    def _task_lines_in(filepath: str) -> list[int]:
+    # Keys of a play that hold task lists.
+    _TASK_SECTIONS = ("pre_tasks", "tasks", "post_tasks", "handlers")
+    # Static imports are resolved at parse time and never reach
+    # v2_playbook_on_task_start, so they could never be marked as run.
+    _STATIC_IMPORTS = {
+        "import_tasks", "ansible.builtin.import_tasks",
+        "import_role", "ansible.builtin.import_role",
+        "import_playbook", "ansible.builtin.import_playbook",
+    }
+
+    @classmethod
+    def _task_lines_in(cls, filepath: str, kind: str) -> list[int]:
+        """Line numbers of every task Ansible can report as started.
+
+        Uses the composed YAML node tree, whose mapping start lines are what
+        task.get_path() reports, on every ansible-core version (AnsibleLoader
+        and ansible_pos changed shape in 2.19). The old regex over '- name:'
+        also caught named blocks (which never fire a task-start event), list
+        items inside module arguments, and plays.
+        """
         try:
+            import yaml
+
             with open(filepath) as fh:
-                content = fh.read()
-        except OSError:
+                root = yaml.compose(fh, Loader=yaml.SafeLoader)
+        except Exception:  # noqa: BLE001 - unparsable or unreadable: not counted
             return []
-        is_playbook = "hosts:" in content
-        if not is_playbook and "import_tasks:" not in content:
+        if not isinstance(root, yaml.SequenceNode):
             return []
         lines: list[int] = []
-        for i, line in enumerate(content.splitlines(), 1):
-            stripped = line.lstrip()
-            if not stripped.startswith("- name:"):
+        if kind == "tasks":
+            cls._walk_tasks(root, lines)
+            return sorted(set(lines))
+        for play in root.value:
+            keys = cls._mapping(play)
+            if keys is None or "hosts" not in keys:
                 continue
-            # In playbook files, indent-0 '- name:' is a play definition, not a task.
-            if is_playbook and not line[0].isspace():
+            for section in cls._TASK_SECTIONS:
+                if isinstance(keys.get(section), yaml.SequenceNode):
+                    cls._walk_tasks(keys[section], lines)
+        return sorted(set(lines))
+
+    @staticmethod
+    def _mapping(node) -> dict | None:
+        import yaml
+
+        if not isinstance(node, yaml.MappingNode):
+            return None
+        return {k.value: v for k, v in node.value if isinstance(k, yaml.ScalarNode)}
+
+    @classmethod
+    def _walk_tasks(cls, seq, lines: list[int]) -> None:
+        import yaml
+
+        for node in seq.value:
+            keys = cls._mapping(node)
+            if keys is None:
                 continue
-            lines.append(i)
-        return lines
+            if "block" in keys:
+                for key in ("block", "rescue", "always"):
+                    if isinstance(keys.get(key), yaml.SequenceNode):
+                        cls._walk_tasks(keys[key], lines)
+                continue
+            if cls._STATIC_IMPORTS & set(keys):
+                continue
+            lines.append(node.start_mark.line + 1)
 
     # ------------------------------------------------------------------
     # Merge with prior run
