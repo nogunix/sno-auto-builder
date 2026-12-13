@@ -54,7 +54,7 @@ test/mock-run.sh refuses to run here.
 local user, so this is meant for a throwaway container or a CI runner. Run it as:
 
   podman run --rm -v "$PWD":/repo:Z -w /repo fedora:44 bash -c \
-    'dnf install -y ansible-core tar openssh-server openssh-clients sshpass && \
+    'dnf install -y ansible-core tar openssh-server openssh-clients sshpass openssl "libgpgme.so.11()(64bit)" && \
      ansible-galaxy collection install -r requirements.yml && ./test/mock-run.sh'
 
 (openssh-clients is required: 01 and 00 run ssh-keygen.)
@@ -98,6 +98,8 @@ tar -czf "$WORKDIR/dist/openshift-install-linux.tar.gz" \
 mkdir -p "$WORKDIR/dist/client"
 cp "$REPO_ROOT/test/mock-bin/oc" "$WORKDIR/dist/client/oc"
 tar -czf "$WORKDIR/dist/openshift-client-linux.tar.gz" -C "$WORKDIR/dist/client" oc
+# The disconnected phase fetches oc-mirror the same way.
+tar -czf "$WORKDIR/dist/oc-mirror.tar.gz" -C "$REPO_ROOT/test/mock-bin" oc-mirror
 echo "==> built fake installer and client tarballs"
 
 # --- Bastion stand-in --------------------------------------------------------
@@ -165,6 +167,8 @@ fi
 # shellcheck disable=SC2329  # invoked via trap
 cleanup() {
   [ -f "$WORKDIR/listener.pid" ] && kill "$(cat "$WORKDIR/listener.pid")" 2>/dev/null || true
+  # The stand-in registry the oc-mirror shim starts.
+  [ -f "$WORKDIR/registry.pid" ] && kill "$(cat "$WORKDIR/registry.pid")" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -502,6 +506,85 @@ elif grep -q 'is not in sno_rhoai_supported_ocp' "$WORKDIR/rhoai-version.log"; t
   echo "    rejected by the version assert, as expected"
 else
   echo "!! 07 failed elsewhere — see $WORKDIR/rhoai-version.log" >&2; rc=1
+fi
+
+# --- 01 with sno_disconnected: registry PKI, trust stores, oc-mirror ---------
+# Its own sno_base_dir so the connected lab above stays as it was. Localhost
+# only: tasks/mirror-registry.yml runs the registry on the bastion under
+# systemd. tasks/mirror-ca.yml (openssl, df) and the localhost half of
+# tasks/mirror-content.yml (/etc/hosts, both CA trust stores, update-ca-trust)
+# run for real; the oc-mirror shim writes the IDMS it would have and starts an
+# HTTPS stand-in for the registry with the certificate mirror-ca just signed,
+# so the tag check's ca_path verification is real too. sno_proxy_ip points at
+# 127.0.0.1 so the registry name in /etc/hosts and the cert SAN reach it.
+export MOCK_REGISTRY_PIDFILE="$WORKDIR/registry.pid"
+DISC="$WORKDIR/disc"
+DISC_ARGS=(-i "$REPO_ROOT/test/inventory" --limit localhost
+  -e "sno_base_dir=$DISC" -e "sno_tf_dir=$DISC/work" -e "sno_pool_dir=$DISC/pool"
+  -e "sno_installer_url=file://$WORKDIR/dist/openshift-install-linux.tar.gz"
+  -e "sno_client_url=file://$WORKDIR/dist/openshift-client-linux.tar.gz"
+  -e "sno_oc_mirror_url=file://$WORKDIR/dist/oc-mirror.tar.gz"
+  -e sno_disconnected=true -e sno_cluster_version=5.0.1 -e sno_bastion_disk_size=120
+  -e sno_mirror_min_host_disk=1 -e sno_proxy_ip=127.0.0.1
+  # One operator package without a channel pin: warned about, not fatal.
+  -e '{"sno_mirror_operators": [{"catalog": "registry.redhat.io/redhat/redhat-operator-index:v5.0", "packages": [{"name": "lvms-operator"}]}]}')
+REG="bastion0.ocp4.example.com:8443"
+
+echo "==> 01-infra-bastion.yml with sno_disconnected=true"
+if ansible-playbook "${DISC_ARGS[@]}" "$REPO_ROOT/01-infra-bastion.yml" \
+     >"$WORKDIR/disc.log" 2>&1; then
+  ok=1
+  ic="$DISC/work/generated/ocp4/install-config.yaml"
+  check() { "$@" || { echo "!! disconnected: failed check: ${*: -2}" >&2; ok=0; }; }
+  check grep -q 'imageDigestSources:' "$ic"
+  check grep -q 'quay.io/openshift-release-dev/ocp-v5.0-art-dev' "$ic"
+  check grep -q 'additionalTrustBundlePolicy: Always' "$ic"
+  if grep -q 'httpProxy' "$ic"; then echo "!! disconnected install-config still has a proxy" >&2; ok=0; fi
+  check grep -q 'mode *= *"none"' "$DISC/work/infra.tf"
+  check grep -q "\"$REG\"" "$DISC/mirror/containers/auth.json"
+  [ "$(stat -c %a "$DISC/mirror/containers/auth.json")" = 600 ] \
+    || { echo "!! the merged pull secret is not 0600" >&2; ok=0; }
+  check test -f "/etc/containers/certs.d/$REG/ca.crt"
+  check test -f /etc/pki/ca-trust/source/anchors/sno-mirror-ocp4.example.com.crt
+  check grep -q "mock-oc-mirror\] umask=0022 .*--cache-dir $DISC/mirror/.cache" "$MOCK_LOG"
+  check grep -q 'WARNING: sno_mirror_operators has no channel pin for lvms-operator' "$WORKDIR/disc.log"
+  if [ "$ok" = 1 ]; then
+    echo "    PKI, trust stores, mirror and install-config all in place"
+  else
+    rc=1
+  fi
+else
+  echo "!! 01 (disconnected) failed — see $WORKDIR/disc.log" >&2; rc=1
+fi
+
+echo "==> negative: the registry has no release tags after the mirror"
+if MOCK_OC_MIRROR_NO_TAGS=1 ansible-playbook "${DISC_ARGS[@]}" \
+     "$REPO_ROOT/01-infra-bastion.yml" >"$WORKDIR/disc-notags.log" 2>&1; then
+  echo "!! expected 01 to fail on an empty tag list" >&2; rc=1
+elif grep -q 'The registry has no tags under openshift/release-images' "$WORKDIR/disc-notags.log"; then
+  echo "    caught by the tag check, as expected"
+else
+  echo "!! 01 failed elsewhere — see $WORKDIR/disc-notags.log" >&2; rc=1
+fi
+
+echo "==> negative: unpinned operator with sno_mirror_require_pinned_operators"
+if ansible-playbook "${DISC_ARGS[@]}" -e sno_mirror_require_pinned_operators=true \
+     "$REPO_ROOT/01-infra-bastion.yml" >"$WORKDIR/disc-unpinned.log" 2>&1; then
+  echo "!! expected 01 to refuse the unpinned operator" >&2; rc=1
+elif grep -q 'sno_mirror_require_pinned_operators is true' "$WORKDIR/disc-unpinned.log"; then
+  echo "    refused by the pinning assert, as expected"
+else
+  echo "!! 01 failed elsewhere — see $WORKDIR/disc-unpinned.log" >&2; rc=1
+fi
+
+echo "==> negative: installer version does not match the mirror pin"
+if ansible-playbook "${DISC_ARGS[@]}" -e sno_cluster_version=5.0.2 \
+     "$REPO_ROOT/01-infra-bastion.yml" >"$WORKDIR/disc-skew.log" 2>&1; then
+  echo "!! expected 01 to refuse sno_cluster_version != sno_mirror_max_version" >&2; rc=1
+elif grep -q 'sno_cluster_version == sno_mirror_max_version' "$WORKDIR/disc-skew.log"; then
+  echo "    refused by the version-alignment assert, as expected"
+else
+  echo "!! 01 failed elsewhere — see $WORKDIR/disc-skew.log" >&2; rc=1
 fi
 
 echo "==> mocked commands invoked:"
