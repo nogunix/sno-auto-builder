@@ -332,8 +332,11 @@ if ansible-playbook "${WORKER_ARGS[@]}" "$REPO_ROOT/06-add-worker.yml" \
    && [ -f "$WORKER_DIR/node.x86_64.iso" ] \
    && cmp -s "$WORKER_DIR/nodes-config.yaml" "$WORKER_DIR/node.x86_64.iso.nodes-config.yaml" \
    && [ -f "$WORKDIR/work/sno01_worker0.tf" ] \
-   && grep -q 'argv: apply .*-target=libvirt_domain.sno01_worker0' "$MOCK_LOG"; then
-  echo "    built the node ISO, recorded its config, applied only the worker"
+   && grep -q 'argv: apply .*-target=libvirt_domain.sno01_worker0' "$MOCK_LOG" \
+   && grep -q 'mock-oc\] adm certificate approve csr-mock1$' "$MOCK_LOG" \
+   && ! grep -q 'mock-oc\] adm certificate approve.*csr-done' "$MOCK_LOG"; then
+  echo "    built the node ISO, recorded its config, applied only the worker,"
+  echo "    approved only the pending CSR"
 else
   echo "!! 06 failed or skipped a step — see $WORKDIR/worker.log" >&2; rc=1
 fi
@@ -385,6 +388,9 @@ if ansible-playbook "${DAY2_ARGS[@]}" "$REPO_ROOT/05-baremetal-day2.yml" \
     || { echo "!! the NNCP does not select the storage NIC by MAC" >&2; ok=0; }
   grep -q 'mock-oc\] debug node/master0' "$MOCK_LOG" \
     || { echo "!! 05 never ran the iSCSI login check" >&2; ok=0; }
+  # support-tools is not mirrored; the debug pod must use the payload image.
+  grep -q 'mock-oc\] debug node/master0.* --image=quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:' "$MOCK_LOG" \
+    || { echo "!! 05's oc debug does not use the release tools image" >&2; ok=0; }
   if [ "$ok" = 1 ]; then
     echo "    applied the mirror manifests by name, rendered the NNCP, ran the iSCSI check"
   else
@@ -506,6 +512,16 @@ elif grep -q 'is not in sno_rhoai_supported_ocp' "$WORKDIR/rhoai-version.log"; t
   echo "    rejected by the version assert, as expected"
 else
   echo "!! 07 failed elsewhere — see $WORKDIR/rhoai-version.log" >&2; rc=1
+fi
+
+echo "==> negative: 07 against a 2.x Operator (no v2 DataScienceCluster)"
+if MOCK_OC_DSC_VERSIONS=v1 ansible-playbook "${RHOAI_ARGS[@]}" \
+     "$REPO_ROOT/07-openshift-ai.yml" >"$WORKDIR/rhoai-dsc-v1.log" 2>&1; then
+  echo "!! expected 07 to reject a CRD without v2" >&2; rc=1
+elif grep -q 'this playbook needs v2' "$WORKDIR/rhoai-dsc-v1.log"; then
+  echo "    rejected by the DSC version assert, as expected"
+else
+  echo "!! 07 failed elsewhere — see $WORKDIR/rhoai-dsc-v1.log" >&2; rc=1
 fi
 
 # --- 01 with sno_disconnected: registry PKI, trust stores, oc-mirror ---------

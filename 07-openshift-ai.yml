@@ -16,6 +16,11 @@
 #   8. verify    — DSC Ready, dashboard route, summary
 #
 # Tags: preflight, idp, lvms, s3, rhoai, dsc, demo, verify
+#
+# Every play puts sno_tf_dir first on PATH: that is where 01 extracts `oc`,
+# and a fresh host (the AWS one, for instance) has no other copy — 07 failed
+# there with "No such file or directory: b'oc'". All plays run on localhost,
+# so the controller's PATH lookup is this host's PATH.
 - name: OpenShift AI - preflight
   hosts: localhost
   gather_facts: false
@@ -24,6 +29,7 @@
   tags: always
   environment:
     KUBECONFIG: "{{ sno_manifests_dir }}/auth/kubeconfig"
+    PATH: "{{ sno_tf_dir }}:{{ lookup('ansible.builtin.env', 'PATH') }}"
   tasks:
     - name: Validate that the RHOAI admin password is set and changed from the default
       ansible.builtin.set_fact:
@@ -109,6 +115,7 @@
   tags: idp
   environment:
     KUBECONFIG: "{{ sno_manifests_dir }}/auth/kubeconfig"
+    PATH: "{{ sno_tf_dir }}:{{ lookup('ansible.builtin.env', 'PATH') }}"
   tasks:
     - name: Check that htpasswd is available (httpd-tools / apache2-utils)
       ansible.builtin.shell:
@@ -198,6 +205,7 @@
   tags: lvms
   environment:
     KUBECONFIG: "{{ sno_manifests_dir }}/auth/kubeconfig"
+    PATH: "{{ sno_tf_dir }}:{{ lookup('ansible.builtin.env', 'PATH') }}"
   tasks:
     - name: Apply the LVMS Operator subscription
       ansible.builtin.command:
@@ -248,6 +256,7 @@
   tags: s3
   environment:
     KUBECONFIG: "{{ sno_manifests_dir }}/auth/kubeconfig"
+    PATH: "{{ sno_tf_dir }}:{{ lookup('ansible.builtin.env', 'PATH') }}"
   tasks:
     - name: Deploy SeaweedFS and the S3 route
       ansible.builtin.command:
@@ -294,6 +303,7 @@
   tags: rhoai
   environment:
     KUBECONFIG: "{{ sno_manifests_dir }}/auth/kubeconfig"
+    PATH: "{{ sno_tf_dir }}:{{ lookup('ansible.builtin.env', 'PATH') }}"
   tasks:
     # A wrong channel only shows up as a Subscription that never resolves;
     # check it against the catalog and fail with the real list instead.
@@ -342,6 +352,29 @@
       delay: 15
       changed_when: false
 
+    # templates/rhoai-dsc.yaml.j2 is a v2 DataScienceCluster, which only RHOAI
+    # 3.x serves. A 2.x Operator installs cleanly and then rejects the DSC with
+    # "no matches for kind DataScienceCluster in version ...v2" — what the
+    # "stable" channel of the 4.20 catalog delivered (2.25) on a live run.
+    - name: Read the DataScienceCluster versions the CRD serves
+      ansible.builtin.command:
+        cmd: >-
+          oc get crd datascienceclusters.datasciencecluster.opendatahub.io
+          -o jsonpath={.spec.versions[?(@.served==true)].name}
+      register: _sno_dsc_crd_versions
+      changed_when: false
+
+    - name: Assert the Operator serves the v2 DataScienceCluster
+      ansible.builtin.assert:
+        that:
+          - "'v2' in _sno_dsc_crd_versions.stdout.split()"
+        fail_msg: >-
+          The installed RHOAI Operator serves DataScienceCluster
+          {{ _sno_dsc_crd_versions.stdout }} only; this playbook needs v2
+          (RHOAI 3.x). Point sno_rhoai_channel at a 3.x channel (e.g.
+          stable-3.4). 2.x does not upgrade in place to 3.x: delete the
+          Subscription, the CSV and the DSCInitialization first.
+
 - name: OpenShift AI - DataScienceCluster
   hosts: localhost
   gather_facts: false
@@ -350,6 +383,7 @@
   tags: dsc
   environment:
     KUBECONFIG: "{{ sno_manifests_dir }}/auth/kubeconfig"
+    PATH: "{{ sno_tf_dir }}:{{ lookup('ansible.builtin.env', 'PATH') }}"
   tasks:
     - name: Apply the DataScienceCluster
       ansible.builtin.command:
@@ -374,6 +408,7 @@
   tags: demo
   environment:
     KUBECONFIG: "{{ sno_manifests_dir }}/auth/kubeconfig"
+    PATH: "{{ sno_tf_dir }}:{{ lookup('ansible.builtin.env', 'PATH') }}"
   tasks:
     - name: Create the demo project and its S3 connection
       ansible.builtin.command:
@@ -394,6 +429,7 @@
   tags: verify
   environment:
     KUBECONFIG: "{{ sno_manifests_dir }}/auth/kubeconfig"
+    PATH: "{{ sno_tf_dir }}:{{ lookup('ansible.builtin.env', 'PATH') }}"
   tasks:
     - name: Assert the DataScienceCluster is still Ready
       ansible.builtin.command:

@@ -304,11 +304,14 @@
     # podman kube play reads a single stream, so both manifests are concatenated.
     # Each document already starts with its own "---" separator; without one,
     # podman rejects the stream with "multi doc yaml could not be split".
+    # --authfile: sno_mcp_image is on registry.redhat.io, and the pull secret
+    # carries its credentials; podman's own auth.json usually does not.
     - name: Deploy the pod
       ansible.builtin.shell:
         cmd: >-
           set -o pipefail &&
-          cat openshift-mcp-server-pod.yaml secret.yaml | podman kube play -
+          cat openshift-mcp-server-pod.yaml secret.yaml
+          | podman kube play --authfile {{ sno_pull_secret_path | quote }} -
         chdir: "{{ sno_mcp_dir }}"
       register: mcp_play
       changed_when: true

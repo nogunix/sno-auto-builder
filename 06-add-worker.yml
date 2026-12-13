@@ -269,11 +269,17 @@
   environment:
     KUBECONFIG: "{{ sno_manifests_dir }}/auth/kubeconfig"
   tasks:
+    # Pending CSRs are picked by the CONDITION column, not by the guide's
+    # go-template (range .items / if not .status): ansible-core 2.16 (CentOS
+    # Stream 10, the AWS host) templated that string a second time despite
+    # raw/endraw and failed with "expected token 'end of print statement', got
+    # 'not'", while 2.20 did not — found on a live run.
     - name: Approve pending CSRs until each worker is Ready with a serving cert
       ansible.builtin.shell:
         cmd: >-
           set -o pipefail;
-          {{ sno_tf_dir }}/oc get csr -o go-template="$TPL"
+          {{ sno_tf_dir }}/oc get csr --no-headers
+          | awk '$NF == "Pending" {print $1}'
           | xargs --no-run-if-empty {{ sno_tf_dir }}/oc adm certificate approve >/dev/null;
           READY=$({{ sno_tf_dir }}/oc get node {{ item.name }}.{{ sno_cluster_name }}.{{ sno_base_domain }}
           -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true);
@@ -281,9 +287,6 @@
           2>/dev/null || true);
           printf '%s:%s\n' "$READY" "$SERVING"
         executable: /bin/bash
-      environment:
-        # Pending = no .status at all (guide §5.10's go-template).
-        TPL: '{% raw %}{{range .items}}{{if not .status}}{{.metadata.name}}{{"\n"}}{{end}}{{end}}{% endraw %}'
       register: _sno_worker_ready
       until: _sno_worker_ready.stdout == 'True:ok'
       retries: 120

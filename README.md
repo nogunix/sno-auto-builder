@@ -369,8 +369,14 @@ claude mcp add --transport http openshift-mcp-server http://localhost:8082/mcp -
 ```
 
 The server is read-only and exposes the `core`, `config`, `openshift` and
-`metrics` toolsets. Generated files land in `~/sno-lab/mcp/`; `secret.yaml`
-there is mode `0600` because it embeds cluster credentials.
+`observability` toolsets. The image is Red Hat's build
+(`registry.redhat.io/openshift-mcp-beta/openshift-mcp-server-rhel9`), pulled
+with the credentials in `sno_pull_secret_path`. Newer upstream builds call the
+monitoring toolset `metrics` instead and refuse to start on `observability` (and
+the other way round), so if you change `sno_mcp_image`, change
+`sno_mcp_toolsets` with it — the config file follows whichever name is listed.
+Generated files land in `~/sno-lab/mcp/`; `secret.yaml` there is mode `0600`
+because it embeds cluster credentials.
 
 Re-running is safe: the pod is only restarted when the manifest, the kubeconfig
 secret, or the pod's running state actually changed. Individual stages can be
