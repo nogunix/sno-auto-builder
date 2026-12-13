@@ -563,7 +563,9 @@ fi
 # /usr/local/bin (on the login PATH, like the real oc) points at the shim and
 # its log. Needs the sshd stand-in; skipped on the --limit localhost fallback.
 if [ ${#LIMIT_ARGS[@]} -eq 0 ]; then
-  printf '#!/bin/sh\nMOCK_LOG=%s exec %s "$@"\n' "$MOCK_LOG" "$REPO_ROOT/test/mock-bin/oc" \
+  # %q: the paths become shell literals, so a checkout under a path with
+  # spaces still works.
+  printf '#!/bin/sh\nMOCK_LOG=%q exec %q "$@"\n' "$MOCK_LOG" "$REPO_ROOT/test/mock-bin/oc" \
     > /usr/local/bin/oc
   chmod 0755 /usr/local/bin/oc
   chmod 0666 "$MOCK_LOG"
