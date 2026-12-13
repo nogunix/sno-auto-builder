@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Mock `oc-mirror --v2` for test/mock-run.sh's disconnected phase. Packed into
+# the tarball 01 fetches from sno_oc_mirror_url, so get_url/unarchive run for
+# real. It does what the real m2m run leaves behind for the checks that follow:
+#   - working-dir/cluster-resources/idms-oc-mirror.yaml with the release
+#     sources for the major in --config's maxVersion (ocp-v<major>.0-art-dev)
+#   - a registry to verify against: a small HTTPS server on the docker://
+#     host:port, using the registry.crt/key that tasks/mirror-ca.yml signed in
+#     the workspace, answering /v2/openshift/release-images/tags/list
+# Knobs: MOCK_REGISTRY_PIDFILE (where the server's pid goes, for cleanup),
+#        MOCK_OC_MIRROR_NO_TAGS=1 (registry answers with an empty tag list).
+set -u
+echo "[mock-oc-mirror] umask=$(umask) $*" >> "${MOCK_LOG:-/dev/null}"
+
+config="" workspace="" target=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --config) config="$2"; shift ;;
+    --workspace) workspace="${2#file://}"; shift ;;
+    docker://*) target="${1#docker://}" ;;
+  esac
+  shift
+done
+[ -n "$config" ] && [ -n "$workspace" ] && [ -n "$target" ] \
+  || { echo "mock oc-mirror: need --config, --workspace and docker://" >&2; exit 2; }
+
+major=$(sed -n 's/.*maxVersion: *"\{0,1\}\([0-9][0-9]*\)\..*/\1/p' "$config" | head -1)
+res="$workspace/working-dir/cluster-resources"
+mkdir -p "$res"
+cat > "$res/idms-oc-mirror.yaml" <<IDMS
+---
+apiVersion: config.openshift.io/v1
+kind: ImageDigestMirrorSet
+metadata:
+  name: idms-release-0
+spec:
+  imageDigestMirrors:
+    - mirrors:
+        - $target/openshift/release
+      source: quay.io/openshift-release-dev/ocp-v${major:-5}.0-art-dev
+    - mirrors:
+        - $target/openshift/release-images
+      source: quay.io/openshift-release-dev/ocp-release
+IDMS
+
+port="${target##*:}"
+pidfile="${MOCK_REGISTRY_PIDFILE:-$workspace/.mock-registry.pid}"
+if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
+  kill "$(cat "$pidfile")" 2>/dev/null || true   # restart with the current cert
+  sleep 0.5
+fi
+tags='["5.0.1-x86_64"]'
+[ "${MOCK_OC_MIRROR_NO_TAGS:-0}" = "1" ] && tags='[]'
+setsid python3 -c '
+import http.server, ssl, sys
+crt, key, port, tags = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if not self.headers.get("Authorization"):
+            self.send_response(401); self.end_headers(); return
+        body = (("{\"name\": \"openshift/release-images\", \"tags\": " + tags + "}")
+                if self.path.endswith("/tags/list") else "{}").encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), H)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(crt, key)
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+srv.serve_forever()
+' "$workspace/registry.crt" "$workspace/registry.key" "$port" "$tags" \
+  </dev/null >/dev/null 2>&1 &
+echo $! > "$pidfile"
+for _ in $(seq 20); do
+  (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break
+  sleep 0.25
+done
+echo "mock oc-mirror: mirrored to $target"
