@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Mock `oc` for test/mock-run.sh's 07-openshift-ai.yml phase. Answers each
-# query 07 makes with the value a healthy RHOAI install reports, so every
-# wait/assert passes on the first try. Knobs:
+# Mock `oc` for test/mock-run.sh's 06-add-worker.yml and 07-openshift-ai.yml
+# phases (also shipped as the `oc` in the fake client tarball, which is what
+# 06 runs from sno_tf_dir). Answers each query with the value a healthy
+# cluster reports, so every wait/assert passes on the first try. Knobs:
 #   MOCK_OC_OCP_VERSION  ClusterVersion to report (default 4.20.42)
 #   MOCK_OC_IDPS         names of the identity providers already configured
 set -u
@@ -9,6 +10,24 @@ echo "[mock-oc] $*" >> "${MOCK_LOG:-/dev/null}"
 args="$*"
 
 case "$args" in
+  "adm node-image create"*)
+    # Writes the ISO into --dir, like the real command.
+    dir=""
+    while [ $# -gt 0 ]; do
+      [ "$1" = "--dir" ] && dir="$2"
+      shift
+    done
+    [ -n "$dir" ] || { echo 'error: --dir is required' >&2; exit 1; }
+    : > "$dir/node.x86_64.iso"
+    echo "Generated ISO at $dir/node.x86_64.iso" ;;
+  "get csr"*)
+    : ;;
+  "adm certificate approve"*)
+    echo 'certificatesigningrequest.certificates.k8s.io approved' ;;
+  "get node "*)
+    printf 'True' ;;
+  "get --raw /api/v1/nodes/"*/proxy/healthz)
+    printf 'ok' ;;
   "get clusterversion version"*)
     printf '%s' "${MOCK_OC_OCP_VERSION:-4.20.42}" ;;
   "get nodes"*capacity*)

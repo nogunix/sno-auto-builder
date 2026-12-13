@@ -93,11 +93,10 @@ echo '{"auths":{"fake.example.com":{"auth":"ZmFrZTpmYWtl"}}}' \
 # Lets get_url and unarchive run for real instead of being stubbed out.
 tar -czf "$WORKDIR/dist/openshift-install-linux.tar.gz" \
   -C "$REPO_ROOT/test/mock-bin" openshift-install
-# 01 also fetches oc for the agent ISO step; the mocked installer never runs
-# it, so a no-op stub is enough.
+# 01 also fetches oc for the agent ISO step (the mocked installer never runs
+# it). 06 then runs that same binary from sno_tf_dir, so ship the oc shim.
 mkdir -p "$WORKDIR/dist/client"
-printf '#!/bin/sh\nexit 0\n' > "$WORKDIR/dist/client/oc"
-chmod +x "$WORKDIR/dist/client/oc"
+cp "$REPO_ROOT/test/mock-bin/oc" "$WORKDIR/dist/client/oc"
 tar -czf "$WORKDIR/dist/openshift-client-linux.tar.gz" -C "$WORKDIR/dist/client" oc
 echo "==> built fake installer and client tarballs"
 
@@ -307,6 +306,52 @@ elif grep -q 'The bastion has no management IP' "$WORKDIR/negative.log"; then
 else
   echo "!! 01 failed, but not at the bastion-IP assert — see $WORKDIR/negative.log" >&2
   rc=1
+fi
+
+# --- 06-add-worker.yml -------------------------------------------------------
+# Runs after 01/02 against their sno_tf_dir. --limit localhost skips the
+# bastion play: it restarts dnsmasq and reloads HAProxy via systemd, which
+# this container does not run (test/mock-run-host.sh is the systemd harness).
+WORKER_ARGS=(-i "$REPO_ROOT/test/inventory" --limit localhost "${OVERRIDES[@]}"
+  -e sno_worker_approve_csrs=true)
+WORKER_DIR="$WORKDIR/work/worker/worker0"
+node_images() { grep -c 'mock-oc\] adm node-image create' "$MOCK_LOG" || true; }
+
+echo "==> 06-add-worker.yml: first worker"
+# Drop 01's oc so 06's own download/extract path runs (from sno_client_url).
+rm -f "$WORKDIR/work/oc" "$WORKDIR/work/openshift-client-linux.tar.gz"
+before=$(node_images)
+if ansible-playbook "${WORKER_ARGS[@]}" "$REPO_ROOT/06-add-worker.yml" \
+     >"$WORKDIR/worker.log" 2>&1 \
+   && [ "$(node_images)" -eq $((before + 1)) ] \
+   && [ -x "$WORKDIR/work/oc" ] \
+   && [ -f "$WORKER_DIR/node.x86_64.iso" ] \
+   && cmp -s "$WORKER_DIR/nodes-config.yaml" "$WORKER_DIR/node.x86_64.iso.nodes-config.yaml" \
+   && [ -f "$WORKDIR/work/sno01_worker0.tf" ] \
+   && grep -q 'argv: apply .*-target=libvirt_domain.sno01_worker0' "$MOCK_LOG"; then
+  echo "    built the node ISO, recorded its config, applied only the worker"
+else
+  echo "!! 06 failed or skipped a step — see $WORKDIR/worker.log" >&2; rc=1
+fi
+
+echo "==> 06-add-worker.yml again, same config: ISO reused"
+before=$(node_images)
+if ansible-playbook "${WORKER_ARGS[@]}" "$REPO_ROOT/06-add-worker.yml" \
+     >"$WORKDIR/worker-rerun.log" 2>&1 && [ "$(node_images)" -eq "$before" ]; then
+  echo "    no rebuild, as expected"
+else
+  echo "!! 06 re-run failed or rebuilt an unchanged ISO — see $WORKDIR/worker-rerun.log" >&2; rc=1
+fi
+
+echo "==> 06-add-worker.yml with a changed worker config: ISO rebuilt"
+before=$(node_images)
+if ansible-playbook "${WORKER_ARGS[@]}" -e sno_worker_ip=192.168.10.21 \
+     "$REPO_ROOT/06-add-worker.yml" >"$WORKDIR/worker-changed.log" 2>&1 \
+   && [ "$(node_images)" -eq $((before + 1)) ] \
+   && grep -q '192.168.10.21' "$WORKER_DIR/node.x86_64.iso.nodes-config.yaml"; then
+  echo "    rebuilt from the new config, as expected"
+else
+  echo "!! 06 did not rebuild after a config change — see $WORKDIR/worker-changed.log" >&2; rc=1
 fi
 
 # --- 00-aws-host.yml (workstation play) and 99-aws-destroy-host.yml ---------
