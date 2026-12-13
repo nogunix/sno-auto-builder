@@ -53,7 +53,11 @@ test/mock-run.sh refuses to run here.
 02-create-sno-cluster.yml appends to /etc/hosts and the bastion plays create a
 local user, so this is meant for a throwaway container or a CI runner. Run it as:
 
-  podman run --rm -v "$PWD":/repo:Z -w /repo fedora:44 ./test/mock-run.sh
+  podman run --rm -v "$PWD":/repo:Z -w /repo fedora:44 bash -c \
+    'dnf install -y ansible-core tar openssh-server openssh-clients sshpass && \
+     ansible-galaxy collection install -r requirements.yml && ./test/mock-run.sh'
+
+(openssh-clients is required: 01 and 00 run ssh-keygen.)
 
 or pass --force if this host really is disposable.
 REFUSE
@@ -136,7 +140,9 @@ if setup_sshd; then
 else
   echo "==> no usable sshd; skipping the bastion plays"
   LIMIT_ARGS=(--limit localhost)
-  # `wait_for port: 22` still has to succeed, so park a bare listener there.
+  # `wait_for port: 22` still has to succeed, so park a listener there. It
+  # sends an SSH banner because 00-aws-host.yml waits with
+  # search_regex: OpenSSH; a silent socket would stall it for 10 minutes.
   if [ "$(id -u)" = "0" ]; then
     python3 -c "
 import socket
@@ -144,7 +150,10 @@ s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(('0.0.0.0', 22)); s.listen(16)
 while True:
-    try: s.accept()[0].close()
+    try:
+        c = s.accept()[0]
+        c.sendall(b'SSH-2.0-OpenSSH_9.9 mock\\r\\n')
+        c.close()
     except OSError: pass
 " &
     echo $! > "$WORKDIR/listener.pid"
@@ -340,7 +349,9 @@ fi
 echo "==> negative: 99-aws with state but no host.tf keeps everything"
 echo '{"version": 4, "resources": [{"type": "aws_instance", "name": "host"}]}' \
   > "$AWS_DIR/terraform.tfstate"
-mv "$AWS_DIR/host.tf" "$AWS_DIR/host.tf.bak"
+# Tolerant moves: if 00 failed above there is no host.tf, and set -e must not
+# abort the phases that follow.
+mv "$AWS_DIR/host.tf" "$AWS_DIR/host.tf.bak" 2>/dev/null || true
 if ansible-playbook "${AWS_ARGS[@]}" "$REPO_ROOT/99-aws-destroy-host.yml" \
      >"$WORKDIR/aws-99-guard.log" 2>&1; then
   echo "!! expected 99-aws to refuse without host.tf" >&2; rc=1
@@ -349,7 +360,7 @@ elif [ -f "$AWS_DIR/terraform.tfstate" ] && grep -q 'host.tf is' "$WORKDIR/aws-9
 else
   echo "!! 99-aws failed elsewhere or removed the state — see $WORKDIR/aws-99-guard.log" >&2; rc=1
 fi
-mv "$AWS_DIR/host.tf.bak" "$AWS_DIR/host.tf"
+mv "$AWS_DIR/host.tf.bak" "$AWS_DIR/host.tf" 2>/dev/null || true
 
 echo "==> 99-aws-destroy-host.yml"
 if ansible-playbook "${AWS_ARGS[@]}" "$REPO_ROOT/99-aws-destroy-host.yml" \
