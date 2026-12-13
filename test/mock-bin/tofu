@@ -8,6 +8,9 @@ log() { echo "[mock-tofu] $*" >> "${MOCK_LOG:-/dev/null}"; }
 log "argv: $*"
 
 case "${1:-}" in
+  version)
+    echo 'OpenTofu v1.13.11 (mock)'
+    ;;
   init)
     echo 'Initializing the backend...'
     echo 'OpenTofu has been successfully initialized!'
@@ -41,6 +44,17 @@ case "${1:-}" in
     exit 1
     ;;
   output)
+    if [ "${2:-}" = "-json" ]; then
+      # 00-aws-host.yml's outputs. 127.0.0.1 so its wait_for port 22 meets
+      # the sshd (or bare listener) test/mock-run.sh already runs.
+      cat <<JSON
+{"host_public_ip": {"value": "${MOCK_BASTION_IP:-127.0.0.1}"},
+ "host_private_ip": {"value": "10.42.0.10"},
+ "host_instance_id": {"value": "i-0mock0000000000000"},
+ "host_availability_zone": {"value": "ap-northeast-1a"}}
+JSON
+      exit 0
+    fi
     if [ "${MOCK_TOFU_OUTPUT_MISSING:-0}" = "1" ]; then
       # Reproduces the documented gotcha: a missing output makes real tofu
       # print a warning *to stdout* and still exit 0. Callers must validate

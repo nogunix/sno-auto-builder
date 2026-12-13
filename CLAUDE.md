@@ -84,7 +84,7 @@ cd /tmp/sno-rendered && tofu init -backend=false && tofu validate && tofu fmt -c
 
 ## Mocked end-to-end run (task coverage)
 
-`test/mock-run.sh` runs `01` and `02` to completion against shims in `test/mock-bin/` (`tofu`, `virsh`, `semanage`, `restorecon`, `openshift-install`). It exists because **`--check` is nearly useless here**: every `command` task is skipped in check mode, so the facts the playbooks register come back empty and the run dies at the first assert — `01` reaches 8 of its 35 tasks, `02` reaches 3 of 16. With the shims on `PATH` the registers are real, `when:` branches evaluate, and `get_url`/`unarchive` actually run against a `file://` tarball built from the fake installer.
+`test/mock-run.sh` runs `01` and `02` to completion against shims in `test/mock-bin/` (`tofu`, `virsh`, `semanage`, `restorecon`, `openshift-install`, plus `oc` and `htpasswd` for `07`). It exists because **`--check` is nearly useless here**: every `command` task is skipped in check mode, so the facts the playbooks register come back empty and the run dies at the first assert — `01` reaches 8 of its 35 tasks, `02` reaches 3 of 16. With the shims on `PATH` the registers are real, `when:` branches evaluate, and `get_url`/`unarchive` actually run against a `file://` tarball built from the fake installer.
 
 ```bash
 podman run --rm -v "$PWD":/repo:Z -w /repo fedora:44 bash -c \
@@ -98,6 +98,17 @@ podman run --rm -v "$PWD":/repo:Z -w /repo fedora:44 bash -c \
 - It pre-creates `/etc/helper_node_setup_info` so the bastion block takes its documented idempotency-guard path instead of actually running `helper_node.sh`.
 - Two phases run `01` with a `sno01_bastion0` domain present (`MOCK_VIRSH_DOMAINS`): once absent from the mocked state (`MOCK_TOFU_STATE`), where `01` must undefine it, and once tracked, where it must not.
 - The last phase is a **negative test**: `MOCK_TOFU_OUTPUT_MISSING=1` makes the mock reproduce the documented gotcha — a missing output warns on *stdout* and exits 0 — and the script asserts that `01` fails at `Assert the bastion received a DHCP lease`. That is the regression test for the IPv4-shape validation; check mode can never reach it.
+- After that it runs **`00-aws-host.yml`'s workstation play** (the tofu shim answers `output -json` with `127.0.0.1`; `--limit localhost` keeps out the instance play, which needs a real EC2 host), a pull secret without `quay.io` (must stop before `tofu apply`), **`99-aws-destroy-host.yml`** with state but no `host.tf` (must refuse and keep the state), a real destroy and a no-op destroy. Then **`07-openshift-ai.yml`** against `test/mock-bin/oc`: a fresh run (must patch OAuth once), a re-run with the provider present (`MOCK_OC_IDPS`, must not), and OCP 5.0.4 (`MOCK_OC_OCP_VERSION`, must fail the version assert).
+
+### What the coverage number means
+
+`callback_plugins/coverage_reporter.py` turns these runs into Cobertura XML for Codecov, one "line" per task. Three rules keep the number honest — keep them if you touch it:
+
+- **A task is covered only when it ran on a host** (`v2_runner_on_ok` / `on_failed`; meta tasks on start). Counting the task-start event credited tasks every run skipped — the whole disconnected path, imported by `01` under `when: sno_disconnected`, looked covered without ever executing.
+- **The denominator is product code only**: root-level playbooks except `test-*.yml`, plus `tasks/**`. The harnesses used to score themselves (~100 tasks at ~100%), and `tasks/*.yml` without an `import_tasks` line were not counted at all.
+- **Task lines come from `yaml.compose`**, not a `- name:` regex: named blocks never fire a task event, static `import_*` lines never run, and the composed node's start line is what `task.get_path()` reports on every ansible-core version (`AnsibleLoader`/`ansible_pos` changed in 2.19).
+
+The CI jobs upload separately and Codecov merges them by line. Uncovered by design: `00`'s instance play, `05`, `06`, and the disconnected `tasks/*.yml` (no `oc-mirror`/registry shims yet).
 - `sno_installer_url` (`vars.yml`) exists so this run can point `get_url` at a local file. It also lets a real deployment use an internal mirror.
 
 `test/mock-run-host.sh` is the companion for `03`, `04` and `99`. Those need more than PATH shims — `03`/`99` drive systemd units and firewalld, and `04` talks to a Kubernetes API — so it runs inside the systemd image built from `test/Containerfile.mock-host`:
