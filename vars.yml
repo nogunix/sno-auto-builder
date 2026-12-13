@@ -538,6 +538,10 @@ sno_mcp_toolsets:
 # Skip TLS verification towards the monitoring routes. Leave false: a cluster
 # built by this repo has the ingress CA in its kubeconfig CA bundle. Set true
 # only if you hit "x509: certificate signed by unknown authority".
+# It covers 04's own Thanos/Alertmanager checks and the "metrics" toolset's
+# `insecure` setting. The "observability" toolset (the default image) has no
+# such switch — it verifies against the kubeconfig CA bundle, so for it the fix
+# for an x509 error is a kubeconfig whose CA bundle carries the ingress CA.
 sno_mcp_insecure_tls: false
 
 # ==============================================================================

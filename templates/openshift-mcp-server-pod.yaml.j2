@@ -31,7 +31,9 @@ data:
     # this namespace through the API and takes the bearer token and the CA
     # bundle from the mounted kubeconfig — so it needs neither URLs nor an
     # auth mode. The route names still have to resolve on this host, which is
-    # what 04-deploy-mcp-server.yml's /etc/hosts block is for.
+    # what 04-deploy-mcp-server.yml's /etc/hosts block is for. There is no
+    # "insecure" switch here: TLS is checked against the kubeconfig CA bundle,
+    # so sno_mcp_insecure_tls does not apply to this toolset.
     monitoring_namespace = "openshift-monitoring"
 {% endif %}
 {% if 'metrics' in sno_mcp_toolsets %}

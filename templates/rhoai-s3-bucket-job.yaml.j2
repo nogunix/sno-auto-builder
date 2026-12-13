@@ -22,10 +22,16 @@ spec:
               set -e
               M=seaweedfs.{{ sno_rhoai_s3_namespace }}.svc:9333
               B="{{ sno_rhoai_s3_bucket }}"
-              if ! echo "s3.bucket.list" | weed shell -master="$M" | grep -qw "$B"; then
+              # Whole-name match on the first field: grep -w would let an
+              # existing "rhoai-backup" stand in for a missing "rhoai".
+              has_bucket() {
+                echo "s3.bucket.list" | weed shell -master="$M" \
+                  | awk '{print $1}' | grep -Fxq -- "$B"
+              }
+              if ! has_bucket; then
                 echo "s3.bucket.create -name $B" | weed shell -master="$M"
               fi
-              echo "s3.bucket.list" | weed shell -master="$M" | grep -qw "$B"
+              has_bucket
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
