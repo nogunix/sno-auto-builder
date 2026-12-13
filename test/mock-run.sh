@@ -354,6 +354,55 @@ else
   echo "!! 06 did not rebuild after a config change — see $WORKDIR/worker-changed.log" >&2; rc=1
 fi
 
+# --- 05-baremetal-day2.yml ---------------------------------------------------
+# Localhost plays only: the iSCSI-target play drives nmcli, targetcli, dnf and
+# firewalld on the bastion. oc-mirror's cluster-resources output is faked.
+DAY2_ARGS=(-i "$REPO_ROOT/test/inventory" --limit localhost "${OVERRIDES[@]}"
+  -e sno_master_layout=baremetal -e sno_disconnected=true)
+RES_DIR="$WORKDIR/mirror/working-dir/cluster-resources"
+mkdir -p "$RES_DIR"
+for f in idms-oc-mirror.yaml itms-oc-mirror.yaml cs-redhat-operator-index-v4-20.yaml \
+         cc-redhat-operator-index-v4-20.yaml; do
+  echo "# fake $f" > "$RES_DIR/$f"
+done
+
+echo "==> 05-baremetal-day2.yml: day-2 on the baremetal layout"
+rm -f "$WORKDIR/work/oc" "$WORKDIR/work/openshift-client-linux.tar.gz"
+if ansible-playbook "${DAY2_ARGS[@]}" "$REPO_ROOT/05-baremetal-day2.yml" \
+     >"$WORKDIR/day2.log" 2>&1; then
+  applied=$(grep 'mock-oc\] apply -f .*idms-oc-mirror.yaml' "$MOCK_LOG" | tail -1)
+  ok=1
+  # §6.2: IDMS, ITMS and CatalogSources by name — never the ClusterCatalog.
+  for want in idms-oc-mirror.yaml itms-oc-mirror.yaml cs-redhat-operator-index-v4-20.yaml; do
+    case "$applied" in *"$want"*) ;; *) echo "!! 05 did not apply $want" >&2; ok=0 ;; esac
+  done
+  case "$applied" in *cc-*) echo "!! 05 applied a ClusterCatalog (cc-*.yaml)" >&2; ok=0 ;; esac
+  grep -q 'mac-address: "52:54:00:26:A1:12"' "$WORKDIR/work/nncp-master0.yaml" \
+    || { echo "!! the NNCP does not select the storage NIC by MAC" >&2; ok=0; }
+  grep -q 'mock-oc\] debug node/master0' "$MOCK_LOG" \
+    || { echo "!! 05 never ran the iSCSI login check" >&2; ok=0; }
+  if [ "$ok" = 1 ]; then
+    echo "    applied the mirror manifests by name, rendered the NNCP, ran the iSCSI check"
+  else
+    rc=1
+  fi
+else
+  echo "!! 05 failed — see $WORKDIR/day2.log" >&2; rc=1
+fi
+
+echo "==> negative: 05 on the single layout"
+# Only the layout is wrong: disconnected and topology satisfy the assert, so
+# the failure can come from the layout condition alone.
+if ansible-playbook -i "$REPO_ROOT/test/inventory" --limit localhost "${OVERRIDES[@]}" \
+     -e sno_master_layout=single -e sno_disconnected=true -e sno_topology=sno \
+     "$REPO_ROOT/05-baremetal-day2.yml" >"$WORKDIR/day2-layout.log" 2>&1; then
+  echo "!! expected 05 to refuse sno_master_layout=single" >&2; rc=1
+elif grep -q "sno_master_layout == 'baremetal'" "$WORKDIR/day2-layout.log"; then
+  echo "    refused by the layout assert, as expected"
+else
+  echo "!! 05 failed elsewhere — see $WORKDIR/day2-layout.log" >&2; rc=1
+fi
+
 # --- 00-aws-host.yml (workstation play) and 99-aws-destroy-host.yml ---------
 # The tofu shim answers `output -json` with 127.0.0.1, so 00's wait_for meets
 # the port-22 listener above. Its second play configures a real EC2 instance
