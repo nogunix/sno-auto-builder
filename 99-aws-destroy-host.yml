@@ -56,11 +56,16 @@
     # The manifest from the last apply is reused as-is rather than re-rendered:
     # destroy only needs the provider block, and re-rendering would need the
     # SSH key and the allowed-address lookup for no benefit.
+    # Retried for the same reason as in 00: GitHub release downloads reset.
     - name: OpenTofu init
       ansible.builtin.command:
         cmd: tofu init -input=false
         chdir: "{{ sno_aws_dir }}"
+      register: _sno_aws_init
       changed_when: false
+      retries: 3
+      delay: 15
+      until: _sno_aws_init.rc == 0
 
     - name: OpenTofu destroy
       ansible.builtin.command:
