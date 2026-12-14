@@ -166,6 +166,25 @@ The bastion's **management IP is not configurable** — it comes from the libvir
 ansible-vault encrypt_string 'yourpassword' --name sno_bastion_password
 ```
 
+### RHEL bastion
+
+The bastion is CentOS Stream 9 by default. To use RHEL 9 instead:
+
+1. Download the **Red Hat Enterprise Linux 9.x KVM Guest Image** (qcow2) from the Customer Portal (Downloads → Red Hat Enterprise Linux 9). It cannot be fetched anonymously, so the playbooks do not download it.
+2. Create an activation key on console.redhat.com (Inventory → System Configuration → Activation Keys) and note your organization ID.
+3. Set:
+
+```yaml
+sno_bastion_os: rhel
+sno_bastion_os_image: /var/lib/libvirt/images/rhel-9.6-x86_64-kvm.qcow2   # a local path
+sno_bastion_rhsm_org_id: "1234567"
+sno_bastion_rhsm_activation_key: "sno-lab"   # ansible-vault encrypt_string
+```
+
+`01` checks the image file and both values before creating anything. It then registers the bastion before `helper_node.sh` runs, because dnf has no repositories until the bastion is registered. The key is never logged. `99-destroy-all.yml` unregisters the bastion before deleting it, so it does not linger in your console.redhat.com inventory.
+
+A RHEL bastion also makes `sno_mirror_registry_type: omr` (Red Hat's mirror registry) a supported setup — see [Disconnected installs](#disconnected-installs).
+
 Ansible behaviour (YAML output, task timing, SSH pipelining) is set in `ansible.cfg` at the repo root.
 
 ## Usage

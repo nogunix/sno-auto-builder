@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Mock `subscription-manager` for test/mock-run.sh's RHEL bastion phase
+# (sno_bastion_os: rhel). Registration state is a file, so `identity` answers
+# the way the real command does before and after `register` / `unregister`.
+#   MOCK_RHSM_STATE  state file (default /tmp/mock-rhsm-registered)
+set -u
+state="${MOCK_RHSM_STATE:-/tmp/mock-rhsm-registered}"
+# Log the verb only: the real arguments include the activation key.
+echo "[mock-subscription-manager] ${1:-}" >> "${MOCK_LOG:-/dev/null}"
+case "${1:-}" in
+  identity)
+    if [ -f "$state" ]; then
+      echo 'system identity: 00000000-0000-0000-0000-000000000000'
+    else
+      echo 'This system is not yet registered. Try '"'"'subscription-manager register --help'"'"' for more information.' >&2
+      exit 1
+    fi ;;
+  register)
+    : > "$state"
+    echo 'The system has been registered with ID: 00000000-0000-0000-0000-000000000000' ;;
+  unregister)
+    rm -f "$state"
+    echo 'System has been unregistered.' ;;
+  *)
+    echo "[mock-subscription-manager] unhandled: $*" >&2
+    exit 64 ;;
+esac

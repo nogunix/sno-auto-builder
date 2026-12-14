@@ -201,6 +201,39 @@
         _ver: "{{ sno_cluster_version | regex_replace('^[a-z]+-', '') }}"
       when: sno_rhoai_enabled | bool
 
+    # A RHEL bastion needs a local image and an activation key; find out now
+    # rather than after tofu has started copying a CentOS URL into the pool or
+    # helper_node.sh has died on a dnf with no repositories.
+    - name: Assert sno_bastion_os is supported
+      ansible.builtin.assert:
+        that:
+          - sno_bastion_os in ['centos', 'rhel']
+        fail_msg: sno_bastion_os must be "centos" or "rhel" (got "{{ sno_bastion_os }}").
+
+    - name: Check the RHEL bastion image
+      ansible.builtin.stat:
+        path: "{{ sno_bastion_os_image }}"
+      register: _sno_bastion_image
+      when: sno_bastion_os == 'rhel'
+
+    - name: Assert the RHEL bastion image and activation key are set
+      ansible.builtin.assert:
+        that:
+          - _sno_bastion_image.stat.isreg | default(false)
+          - sno_bastion_rhsm_org_id | string | length > 0
+          - sno_bastion_rhsm_activation_key | length > 0
+        fail_msg: >-
+          sno_bastion_os=rhel needs: {{ _missing | join('; ') }}.
+          See the comment above sno_bastion_os in vars.yml.
+      vars:
+        _missing: >-
+          {{ ([] if _sno_bastion_image.stat.isreg | default(false) else
+               ['sno_bastion_os_image as a local RHEL 9 KVM Guest Image qcow2 (got "'
+                ~ sno_bastion_os_image ~ '"; it cannot be downloaded anonymously)'])
+             + ([] if sno_bastion_rhsm_org_id | string | length > 0 else ['sno_bastion_rhsm_org_id'])
+             + ([] if sno_bastion_rhsm_activation_key | length > 0 else ['sno_bastion_rhsm_activation_key']) }}
+      when: sno_bastion_os == 'rhel'
+
     - name: Remove legacy standalone .tf files superseded by infra.tf
       ansible.builtin.file:
         path: "{{ sno_tf_dir }}/{{ item }}"
@@ -355,6 +388,52 @@
     - name: Wait for SSH to become available
       ansible.builtin.wait_for_connection:
         timeout: 300
+
+    # Outside the helper_node.sh guard: registration has to come first (dnf
+    # has no repositories on an unregistered RHEL), and a bastion that lost
+    # its registration should get it back on the next run. `identity` exits
+    # non-zero when the system is not registered.
+    - name: Check whether the RHEL bastion is registered
+      ansible.builtin.command: subscription-manager identity
+      register: _sno_rhsm_identity
+      changed_when: false
+      failed_when: false
+      become: true
+      when: sno_bastion_os == 'rhel'
+
+    - name: Register the RHEL bastion with an activation key
+      ansible.builtin.command:
+        argv:
+          - subscription-manager
+          - register
+          - --org
+          - "{{ sno_bastion_rhsm_org_id }}"
+          - --activationkey
+          - "{{ sno_bastion_rhsm_activation_key }}"
+      register: _sno_rhsm_register
+      until: _sno_rhsm_register.rc == 0
+      retries: 3
+      delay: 10
+      changed_when: _sno_rhsm_register.rc == 0
+      # no_log hides the key, and with it the reason for a failure; report
+      # that from stderr below instead (subscription-manager does not echo
+      # the key there).
+      failed_when: false
+      become: true
+      no_log: true
+      when:
+        - sno_bastion_os == 'rhel'
+        - _sno_rhsm_identity.rc != 0
+
+    - name: Assert the RHEL bastion registered
+      ansible.builtin.assert:
+        that:
+          - _sno_rhsm_register.rc == 0
+        fail_msg: >-
+          subscription-manager register failed:
+          {{ _sno_rhsm_register.stderr | default('') | trim }}
+          Check sno_bastion_rhsm_org_id / sno_bastion_rhsm_activation_key.
+      when: _sno_rhsm_register is not skipped and sno_bastion_os == 'rhel'
 
     - name: Check if helper node is already setup
       ansible.builtin.stat:

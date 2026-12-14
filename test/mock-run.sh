@@ -296,6 +296,59 @@ else
   echo "!! 01 removed the bastion although tofu state list failed — see $WORKDIR/statefail.log" >&2; rc=1
 fi
 
+# --- RHEL bastion (sno_bastion_os: rhel) -------------------------------------
+# The bastion play registers the bastion before anything else. It runs over
+# SSH with become, where sudo's secure_path reaches /usr/local/bin but not the
+# mock PATH, so a wrapper there points at the shim (same trick as `oc` below).
+RHEL_IMAGE="$WORKDIR/rhel-9-kvm.qcow2"
+RHEL_ARGS=(-e sno_bastion_os=rhel -e "sno_bastion_os_image=$RHEL_IMAGE"
+  -e sno_bastion_rhsm_org_id=1234567 -e sno_bastion_rhsm_activation_key=mock-key)
+registers() { grep -c 'mock-subscription-manager\] register$' "$MOCK_LOG" || true; }
+
+echo "==> negative: RHEL bastion without a local image"
+if ansible-playbook -i "$REPO_ROOT/test/inventory" --limit localhost "${OVERRIDES[@]}" \
+     "${RHEL_ARGS[@]}" "$REPO_ROOT/01-infra-bastion.yml" >"$WORKDIR/rhel-noimage.log" 2>&1; then
+  echo "!! expected 01 to refuse sno_bastion_os=rhel without the image file" >&2; rc=1
+elif grep -q 'sno_bastion_os=rhel needs' "$WORKDIR/rhel-noimage.log"; then
+  echo "    refused by the RHEL preflight, as expected"
+else
+  echo "!! 01 failed elsewhere — see $WORKDIR/rhel-noimage.log" >&2; rc=1
+fi
+
+if [ ${#LIMIT_ARGS[@]} -eq 0 ]; then
+  : > "$RHEL_IMAGE"
+  export MOCK_RHSM_STATE="$WORKDIR/rhsm-registered"
+  printf '#!/bin/sh\nMOCK_LOG=%q MOCK_RHSM_STATE=%q exec %q "$@"\n' \
+    "$MOCK_LOG" "$MOCK_RHSM_STATE" "$REPO_ROOT/test/mock-bin/subscription-manager" \
+    > /usr/local/bin/subscription-manager
+  chmod 0755 /usr/local/bin/subscription-manager
+  chmod 0666 "$MOCK_LOG"
+
+  echo "==> 01 with a RHEL bastion: registered once"
+  before=$(registers)
+  if ansible-playbook -i "$REPO_ROOT/test/inventory" "${OVERRIDES[@]}" "${RHEL_ARGS[@]}" \
+       "$REPO_ROOT/01-infra-bastion.yml" >"$WORKDIR/rhel.log" 2>&1 \
+     && [ "$(registers)" -eq $((before + 1)) ] \
+     && grep -q "source *= \"$RHEL_IMAGE\"" "$WORKDIR/work/sno01_bastion0.tf"; then
+    echo "    registered the bastion and rendered the local image"
+  else
+    echo "!! 01 with a RHEL bastion failed or did not register — see $WORKDIR/rhel.log" >&2; rc=1
+  fi
+
+  echo "==> 01 with a RHEL bastion again: not registered twice"
+  before=$(registers)
+  if ansible-playbook -i "$REPO_ROOT/test/inventory" "${OVERRIDES[@]}" "${RHEL_ARGS[@]}" \
+       "$REPO_ROOT/01-infra-bastion.yml" >"$WORKDIR/rhel-rerun.log" 2>&1 \
+     && [ "$(registers)" -eq "$before" ]; then
+    echo "    left the registration alone, as expected"
+  else
+    echo "!! 01 re-run failed or registered again — see $WORKDIR/rhel-rerun.log" >&2; rc=1
+  fi
+  # Back to the default bastion for the phases below.
+  rm -f /usr/local/bin/subscription-manager "$MOCK_RHSM_STATE"
+  unset MOCK_RHSM_STATE
+fi
+
 # --- Negative path: the tofu-output-missing gotcha ---------------------------
 # A missing output makes real tofu warn on *stdout* and exit 0, so the callers
 # validate the IPv4 shape rather than the exit code. Prove the assert catches it.

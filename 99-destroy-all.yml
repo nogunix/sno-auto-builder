@@ -25,6 +25,51 @@
         path: "{{ sno_tf_dir }}"
       register: tf_dir_stat
 
+    # A RHEL bastion (sno_bastion_os: rhel) stays listed under console.redhat.com
+    # inventory after its VM is gone unless it unregisters first. Best effort and
+    # not gated on sno_bastion_os, like the mirror cleanup further down: the flag
+    # may have been flipped back since 01, and on a CentOS bastion (or one that
+    # is already down) this is a no-op.
+    - name: Read the bastion IP for unregistering
+      ansible.builtin.command:
+        cmd: tofu output -raw bastion_ip
+        chdir: "{{ sno_tf_dir }}"
+      register: _sno_99_bastion_ip
+      changed_when: false
+      failed_when: false
+      when: tf_dir_stat.stat.exists
+
+    # `tofu output -raw` prints a warning on stdout and exits 0 when the output
+    # is missing, so only an IPv4-shaped answer counts.
+    - name: Unregister a RHEL bastion from Red Hat Subscription Management
+      ansible.builtin.command:
+        argv:
+          - sshpass
+          - -e
+          - ssh
+          - -o
+          - ConnectTimeout=10
+          - -o
+          - StrictHostKeyChecking=no
+          - -o
+          - UserKnownHostsFile=/dev/null
+          - -o
+          - LogLevel=ERROR
+          - "{{ sno_bastion_user }}@{{ _sno_99_bastion_ip.stdout | trim }}"
+          - >-
+            if command -v subscription-manager >/dev/null &&
+            sudo subscription-manager identity >/dev/null 2>&1;
+            then sudo subscription-manager unregister; fi
+      environment:
+        SSHPASS: "{{ sno_bastion_password }}"
+      register: _sno_99_unregister
+      changed_when: "'unregistered' in _sno_99_unregister.stdout"
+      failed_when: false
+      no_log: true
+      when:
+        - tf_dir_stat.stat.exists
+        - _sno_99_bastion_ip.stdout | default('') | trim is match('^\d{1,3}(\.\d{1,3}){3}$')
+
     - name: OpenTofu destroy (remove all VMs, networks, pool)
       ansible.builtin.command:
         cmd: tofu destroy -auto-approve

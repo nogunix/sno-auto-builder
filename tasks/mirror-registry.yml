@@ -8,8 +8,8 @@
 # be declared by a play.
 #
 # Plain Docker Distribution rather than Red Hat's mirror-registry: that one is
-# supported on RHEL only and wants ~8 GB RAM, and this bastion is CentOS Stream
-# with sno_bastion_memory (4 GB by default).
+# supported on RHEL only and wants ~8 GB RAM, and the default bastion is CentOS
+# Stream with sno_bastion_memory 4 GB (tasks/omr-registry.yml is the opt-in).
 
 - name: Install podman and htpasswd on the bastion
   ansible.builtin.dnf:
