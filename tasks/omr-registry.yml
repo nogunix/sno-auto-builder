@@ -7,8 +7,9 @@
 # volume by-id, `mirror-registry install` with --sqliteStorage, CA trust, wait
 # for /v2/ to answer 401, podman login with an explicit --authfile).
 #
-# OMR is supported on RHEL 8/9 only. This bastion is CentOS Stream 9, so a run
-# here is a functional check of the procedure, not a supported configuration.
+# OMR is supported on RHEL 8/9 only. With sno_bastion_os: rhel this is a
+# supported setup; on the default CentOS Stream 9 bastion a run is a
+# functional check of the procedure, not a supported configuration.
 
 - name: Assert the bastion has enough memory for OMR
   ansible.builtin.assert:

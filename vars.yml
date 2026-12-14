@@ -37,13 +37,27 @@ sno_mgmt_bridge: "defbr0"
 # [CHANGE] sno_bastion_password — default is "redhat"; set via cloud-init in bastion.tf.j2
 #          Store it with ansible-vault rather than in plaintext for anything but a throwaway lab:
 #            ansible-vault encrypt_string 'yourpassword' --name sno_bastion_password
-# [CHANGE] sno_bastion_os_image — CentOS Stream 9 generic cloud image (cloud-init compatible qcow2)
+# [CHANGE] sno_bastion_os_image — CentOS Stream 9 generic cloud image (cloud-init compatible qcow2),
+#          or, with sno_bastion_os: rhel, the path of a RHEL 9 "KVM Guest Image"
+#          qcow2 on this host (see sno_bastion_os below)
 sno_bastion_user: "redhat"
 sno_bastion_password: "redhat"
 sno_bastion_vcpu: 2
 sno_bastion_memory: 4
 sno_bastion_disk_size: 20
 sno_bastion_os_image: "https://cloud.centos.org/centos/9-stream/x86_64/images/CentOS-Stream-GenericCloud-9-latest.x86_64.qcow2"
+# Bastion OS: "centos" (default) or "rhel" (RHEL 9). For "rhel":
+#   - sno_bastion_os_image must be a local file: Red Hat's KVM Guest Image
+#     cannot be downloaded anonymously, so fetch it from the Customer Portal
+#     (Downloads > RHEL 9 > Red Hat Enterprise Linux 9.x KVM Guest Image) and
+#     point this at it, e.g. "/var/lib/libvirt/images/rhel-9.6-x86_64-kvm.qcow2".
+#   - 01 registers the bastion with an activation key (console.redhat.com >
+#     Inventory > System Configuration > Activation Keys) before installing
+#     anything; dnf has no repositories until then. 99 unregisters it.
+# [CHANGE] sno_bastion_rhsm_activation_key — store it with ansible-vault.
+sno_bastion_os: "centos"
+sno_bastion_rhsm_org_id: ""
+sno_bastion_rhsm_activation_key: ""
 sno_bastion_mac_mgmt: "52:54:00:a1:23:10"   # NIC on default_network (management, DHCP)
 sno_bastion_mac_sno: "52:54:00:26:a1:02"    # NIC on sno_network (cluster access, static)
 
@@ -281,8 +295,8 @@ sno_mirror_registry_user: "mirror"
 #          anything but a throwaway lab (same reasoning as the bastion password)
 sno_mirror_registry_password: "mirror"
 # Plain Docker Distribution. Red Hat's mirror-registry (Quay mini) is supported
-# on RHEL only — this bastion is CentOS Stream — and wants ~8 GB RAM against the
-# 4 GB here. Pulled from quay.io rather than docker.io to stay clear of Docker
+# on RHEL only — the bastion is CentOS Stream unless sno_bastion_os is "rhel" —
+# and wants ~8 GB RAM against the 4 GB here (sno_mirror_registry_type: omr). Pulled from quay.io rather than docker.io to stay clear of Docker
 # Hub's anonymous rate limit.
 sno_mirror_registry_image: "quay.io/libpod/registry:2.8.2"
 sno_mirror_registry_dir: "/opt/sno-mirror"      # on the bastion
@@ -381,8 +395,10 @@ sno_mirror_image_sources:
 # "distribution" — the Docker Distribution registry above (default).
 # "omr"          — mirror registry for Red Hat OpenShift 2.x from its offline
 #                  bundle (tasks/omr-registry.yml).
-#                  OMR is supported on RHEL 8/9 only; the bastion here is
-#                  CentOS Stream 9. Needs sno_bastion_memory >= 6 and a
+#                  OMR is supported on RHEL 8/9 only: pair it with
+#                  sno_bastion_os: rhel for a supported setup (on the
+#                  default CentOS Stream 9 bastion it is a functional check
+#                  only). Needs sno_bastion_memory >= 6 and a
 #                  password of 8+ characters. The OMR admin user is
 #                  sno_mirror_registry_user (set it to e.g. "init").
 sno_mirror_registry_type: "distribution"
