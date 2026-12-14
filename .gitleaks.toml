@@ -1,6 +1,13 @@
 # Allowlist for Red Hat InfoSec's leak scanning (PwnedAlert / rh-pre-commit).
 # Only the top-level [allowlist] is read; keep it valid TOML, or the whole
 # file is ignored.
+
+# Plain gitleaks v8 uses a repo-root .gitleaks.toml *instead of* its built-in
+# rules, so without this a bare `gitleaks git .` would scan with no rules at
+# all. InfoSec's scanners read only [allowlist] and ignore this section.
+[extend]
+useDefault = true
+
 [allowlist]
 description = "Test fixtures that only look like secrets"
 regexes = [
