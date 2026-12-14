@@ -6,6 +6,39 @@
     - vars.yml
 
   tasks:
+    # A RHEL bastion needs a local image and an activation key. First task of
+    # the first play, so a rejected configuration leaves the host untouched:
+    # nothing below (libvirt directories, the mirror PKI, tofu) has run yet.
+    - name: Assert sno_bastion_os is supported
+      ansible.builtin.assert:
+        that:
+          - sno_bastion_os in ['centos', 'rhel']
+        fail_msg: sno_bastion_os must be "centos" or "rhel" (got "{{ sno_bastion_os }}").
+
+    - name: Check the RHEL bastion image
+      ansible.builtin.stat:
+        path: "{{ sno_bastion_os_image }}"
+      register: _sno_bastion_image
+      when: sno_bastion_os == 'rhel'
+
+    - name: Assert the RHEL bastion image and activation key are set
+      ansible.builtin.assert:
+        that:
+          - _sno_bastion_image.stat.isreg | default(false)
+          - sno_bastion_rhsm_org_id | string | length > 0
+          - sno_bastion_rhsm_activation_key | length > 0
+        fail_msg: >-
+          sno_bastion_os=rhel needs: {{ _missing | join('; ') }}.
+          See the comment above sno_bastion_os in vars.yml.
+      vars:
+        _missing: >-
+          {{ ([] if _sno_bastion_image.stat.isreg | default(false) else
+               ['sno_bastion_os_image as a local RHEL 9 KVM Guest Image qcow2 (got "'
+                ~ sno_bastion_os_image ~ '"; it cannot be downloaded anonymously)'])
+             + ([] if sno_bastion_rhsm_org_id | string | length > 0 else ['sno_bastion_rhsm_org_id'])
+             + ([] if sno_bastion_rhsm_activation_key | length > 0 else ['sno_bastion_rhsm_activation_key']) }}
+      when: sno_bastion_os == 'rhel'
+
     # OCP 5.x installs RHCOS 10 (osImageStream defaults to rhel-10 for major
     # >= 5), and RHEL 10 needs an x86-64-v3 CPU (KCS 7066628). Nothing in the
     # installer, the agent or MCO checks for it, so an older CPU only fails
@@ -200,39 +233,6 @@
       vars:
         _ver: "{{ sno_cluster_version | regex_replace('^[a-z]+-', '') }}"
       when: sno_rhoai_enabled | bool
-
-    # A RHEL bastion needs a local image and an activation key; find out now
-    # rather than after tofu has started copying a CentOS URL into the pool or
-    # helper_node.sh has died on a dnf with no repositories.
-    - name: Assert sno_bastion_os is supported
-      ansible.builtin.assert:
-        that:
-          - sno_bastion_os in ['centos', 'rhel']
-        fail_msg: sno_bastion_os must be "centos" or "rhel" (got "{{ sno_bastion_os }}").
-
-    - name: Check the RHEL bastion image
-      ansible.builtin.stat:
-        path: "{{ sno_bastion_os_image }}"
-      register: _sno_bastion_image
-      when: sno_bastion_os == 'rhel'
-
-    - name: Assert the RHEL bastion image and activation key are set
-      ansible.builtin.assert:
-        that:
-          - _sno_bastion_image.stat.isreg | default(false)
-          - sno_bastion_rhsm_org_id | string | length > 0
-          - sno_bastion_rhsm_activation_key | length > 0
-        fail_msg: >-
-          sno_bastion_os=rhel needs: {{ _missing | join('; ') }}.
-          See the comment above sno_bastion_os in vars.yml.
-      vars:
-        _missing: >-
-          {{ ([] if _sno_bastion_image.stat.isreg | default(false) else
-               ['sno_bastion_os_image as a local RHEL 9 KVM Guest Image qcow2 (got "'
-                ~ sno_bastion_os_image ~ '"; it cannot be downloaded anonymously)'])
-             + ([] if sno_bastion_rhsm_org_id | string | length > 0 else ['sno_bastion_rhsm_org_id'])
-             + ([] if sno_bastion_rhsm_activation_key | length > 0 else ['sno_bastion_rhsm_activation_key']) }}
-      when: sno_bastion_os == 'rhel'
 
     - name: Remove legacy standalone .tf files superseded by infra.tf
       ansible.builtin.file:

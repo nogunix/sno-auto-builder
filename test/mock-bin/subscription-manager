@@ -3,7 +3,7 @@
 # (sno_bastion_os: rhel). Registration state is a file, so `identity` answers
 # the way the real command does before and after `register` / `unregister`.
 #   MOCK_RHSM_STATE  state file (default /tmp/mock-rhsm-registered)
-set -u
+set -euo pipefail
 state="${MOCK_RHSM_STATE:-/tmp/mock-rhsm-registered}"
 # Log the verb only: the real arguments include the activation key.
 echo "[mock-subscription-manager] ${1:-}" >> "${MOCK_LOG:-/dev/null}"

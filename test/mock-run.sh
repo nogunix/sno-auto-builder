@@ -306,13 +306,19 @@ RHEL_ARGS=(-e sno_bastion_os=rhel -e "sno_bastion_os_image=$RHEL_IMAGE"
 registers() { grep -c 'mock-subscription-manager\] register$' "$MOCK_LOG" || true; }
 
 echo "==> negative: RHEL bastion without a local image"
+# A fresh base dir: the preflight must reject the run before 01 creates
+# anything there (libvirt directories, the mirror PKI, rendered .tf files).
+RHEL_NEG="$WORKDIR/rhel-neg"
 if ansible-playbook -i "$REPO_ROOT/test/inventory" --limit localhost "${OVERRIDES[@]}" \
+     -e "sno_base_dir=$RHEL_NEG" -e "sno_tf_dir=$RHEL_NEG/work" -e "sno_pool_dir=$RHEL_NEG/pool" \
      "${RHEL_ARGS[@]}" "$REPO_ROOT/01-infra-bastion.yml" >"$WORKDIR/rhel-noimage.log" 2>&1; then
   echo "!! expected 01 to refuse sno_bastion_os=rhel without the image file" >&2; rc=1
-elif grep -q 'sno_bastion_os=rhel needs' "$WORKDIR/rhel-noimage.log"; then
-  echo "    refused by the RHEL preflight, as expected"
-else
+elif ! grep -q 'sno_bastion_os=rhel needs: sno_bastion_os_image' "$WORKDIR/rhel-noimage.log"; then
   echo "!! 01 failed elsewhere — see $WORKDIR/rhel-noimage.log" >&2; rc=1
+elif [ -e "$RHEL_NEG" ]; then
+  echo "!! the RHEL preflight failed only after 01 had created $RHEL_NEG" >&2; rc=1
+else
+  echo "    refused by the RHEL preflight before touching the host, as expected"
 fi
 
 if [ ${#LIMIT_ARGS[@]} -eq 0 ]; then
