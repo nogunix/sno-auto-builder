@@ -454,8 +454,10 @@ sno_rhoai_min_cpu: 12
 sno_rhoai_min_memory_gib: 40
 
 # RHOAI Operator subscription. 07 fails with the list of real channels if
-# this one is not in the catalog. "stable" always exists.
-sno_rhoai_channel: "stable"
+# this one is not in the catalog. Pinned to a 3.x channel on purpose: the DSC
+# 07 applies is v2, which 2.x does not serve, and "stable" in the 4.20 catalog
+# still points at 2.25 (found on a live run). 07 asserts the CRD serves v2.
+sno_rhoai_channel: "stable-3.4"
 # Optional exact CSV, e.g. "rhods-operator.3.4.6". Empty = channel head.
 sno_rhoai_starting_csv: ""
 
@@ -514,21 +516,32 @@ sno_rhoai_demo_project: "rhoai-demo"
 sno_mcp_port: 8082
 sno_mcp_dir: "{{ sno_base_dir }}/mcp"
 sno_mcp_source_kubeconfig: "{{ sno_manifests_dir }}/auth/kubeconfig"
-sno_mcp_image: "quay.io/redhat-user-workloads/crt-nshift-lightspeed-tenant/openshift-mcp-server:latest"
+# The Red Hat build of the MCP server for OpenShift (solution 7145023 shows the
+# same image behind RHOAI's MCP catalog). It needs registry.redhat.io
+# credentials, which 04 takes from sno_pull_secret_path. The Konflux image
+# used before (quay.io/redhat-user-workloads/crt-nshift-lightspeed-tenant/
+# openshift-mcp-server) stopped allowing anonymous pulls — found on a fresh
+# AWS host, where nothing was cached.
+sno_mcp_image: "registry.redhat.io/openshift-mcp-beta/openshift-mcp-server-rhel9:0.2"
 # ServiceAccount that supplies the bearer token for Thanos Querier and
 # Alertmanager. It gets read-only monitoring roles and nothing else.
 sno_mcp_sa_name: "mcp-metrics"
 sno_mcp_namespace: "openshift-monitoring"
-# "observability" no longer exists in the image — the server exits with
-# "invalid toolset name: observability". Use "metrics" instead.
+# The monitoring toolset is "observability" in the Red Hat build above and
+# "metrics" in newer upstream builds; each rejects the other's name at start-up
+# ("invalid toolset name: ..."). Change it together with sno_mcp_image.
 sno_mcp_toolsets:
   - core
   - config
   - openshift
-  - metrics
+  - observability
 # Skip TLS verification towards the monitoring routes. Leave false: a cluster
 # built by this repo has the ingress CA in its kubeconfig CA bundle. Set true
 # only if you hit "x509: certificate signed by unknown authority".
+# It covers 04's own Thanos/Alertmanager checks and the "metrics" toolset's
+# `insecure` setting. The "observability" toolset (the default image) has no
+# such switch — it verifies against the kubeconfig CA bundle, so for it the fix
+# for an x509 error is a kubeconfig whose CA bundle carries the ingress CA.
 sno_mcp_insecure_tls: false
 
 # ==============================================================================

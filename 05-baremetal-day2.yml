@@ -363,10 +363,25 @@
   environment:
     KUBECONFIG: "{{ sno_manifests_dir }}/auth/kubeconfig"
   tasks:
+    # `oc debug node` defaults to registry.redhat.io/rhel9/support-tools,
+    # which the mirror does not carry: on a live disconnected run the debug
+    # pod sat in ImagePullBackOff until the 15-minute timeout. The openshift/
+    # tools ImageStream points at the release payload's tools image by digest,
+    # which the release IDMS maps to the mirror.
+    - name: Read the release tools image
+      ansible.builtin.command:
+        cmd: >-
+          {{ sno_tf_dir }}/oc get imagestream tools -n openshift
+          -o 'jsonpath={.spec.tags[?(@.name=="latest")].from.name}'
+      register: _sno_tools_image
+      changed_when: false
+      failed_when: _sno_tools_image.stdout is not search('@sha256:')
+
     - name: Discover, log in, list, log out (oc debug)
       ansible.builtin.command:
         cmd: >-
-          {{ sno_tf_dir }}/oc debug node/master0.{{ sno_cluster_name }}.{{ sno_base_domain }} -- chroot /host bash -c '
+          {{ sno_tf_dir }}/oc debug node/master0.{{ sno_cluster_name }}.{{ sno_base_domain }}
+          --image={{ _sno_tools_image.stdout | trim }} -- chroot /host bash -c '
           ip route get {{ sno_storage_target_ip }};
           iscsiadm -m discovery -t sendtargets -p {{ sno_storage_target_ip }}:3260 &&
           iscsiadm -m node -T {{ sno_iscsi_iqn }} -p {{ sno_storage_target_ip }}:3260 --login &&

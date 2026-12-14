@@ -1,6 +1,8 @@
 # Creates sno_rhoai_s3_bucket through `weed shell`; the image carries no S3
-# client. Re-created on every run (Jobs are immutable), and creating an
-# existing bucket is harmless, so the job is safe to repeat.
+# client. Re-created on every run (Jobs are immutable), so it must be safe to
+# repeat: `s3.bucket.create` on an existing bucket fails with "bucket ...
+# already exists" (seaweedfs 4.55 — found when 07 was re-run on a live lab),
+# so it only creates the bucket when the listing lacks it.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -19,8 +21,17 @@ spec:
             - |
               set -e
               M=seaweedfs.{{ sno_rhoai_s3_namespace }}.svc:9333
-              echo "s3.bucket.create -name {{ sno_rhoai_s3_bucket }}" | weed shell -master="$M"
-              echo "s3.bucket.list" | weed shell -master="$M" | grep -qw "{{ sno_rhoai_s3_bucket }}"
+              B="{{ sno_rhoai_s3_bucket }}"
+              # Whole-name match on the first field: grep -w would let an
+              # existing "rhoai-backup" stand in for a missing "rhoai".
+              has_bucket() {
+                echo "s3.bucket.list" | weed shell -master="$M" \
+                  | awk '{print $1}' | grep -Fxq -- "$B"
+              }
+              if ! has_bucket; then
+                echo "s3.bucket.create -name $B" | weed shell -master="$M"
+              fi
+              has_bucket
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:

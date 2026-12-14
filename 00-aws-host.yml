@@ -287,6 +287,8 @@
     # networkConfig in agent-config.yaml with nmstatectl.
     # xorriso: provides mkisofs, which the dmacvicar/libvirt provider execs
     # to build the bastion's cloud-init ISO (found on the first live run).
+    # httpd-tools: 07-openshift-ai.yml generates the htpasswd entry on this
+    # host and installs nothing itself.
     - name: Install the lab host packages
       ansible.builtin.dnf:
         name:
@@ -294,6 +296,7 @@
           - ansible-core
           - firewalld
           - git
+          - httpd-tools
           - libvirt
           - nmstate
           - policycoreutils-python-utils
@@ -498,6 +501,17 @@
     # Async so the 40+ minute 02 survives the SSH session; tee keeps a log per
     # playbook on the instance that outlives a failed or interrupted run. The
     # log directory is 0700 like cycle-test.sh's.
+    # A file rather than an inline -e: the command line ends up in the task
+    # result, so a failed run printed every value — an RHOAI admin password
+    # included — into the workstation's log.
+    - name: Write the extra vars for the instance runs
+      ansible.builtin.copy:
+        dest: "{{ _sno_aws_remote_home }}/sno-aws-extra-vars.json"
+        content: "{{ sno_aws_run_extra_vars | to_json }}"
+        mode: "0600"
+      no_log: true
+      when: sno_aws_run_playbooks | length > 0
+
     - name: Run the lab playbooks on the instance
       ansible.builtin.shell:
         cmd: |
@@ -506,7 +520,7 @@
             log="$HOME/sno-aws-logs/$(basename "$pb" .yml).log"
             echo "=== $pb (log: $log)"
             ansible-playbook "$pb" -e sno_pull_secret_path={{ _sno_aws_remote_pull_secret | quote }} \
-              -e {{ sno_aws_run_extra_vars | to_json | quote }} 2>&1 \
+              -e @{{ (_sno_aws_remote_home ~ '/sno-aws-extra-vars.json') | quote }} 2>&1 \
               | tee "$log" | tail -n 40 || { echo "=== $pb failed; stopping"; exit 1; }
           done
         chdir: "{{ _sno_aws_repo }}"
@@ -564,7 +578,7 @@
           - >-
             {{ 'Note:     -e given to 00 does not reach the instance; use sno_aws_run_extra_vars or edit vars.yml'
                if sno_aws_run_extra_vars | length == 0 else
-               'Extra vars for the instance runs: ' ~ (sno_aws_run_extra_vars | to_json) }}
+               'Extra vars for the instance runs (values hidden): ' ~ (sno_aws_run_extra_vars | list | join(', ')) }}
           - "Console:  after 03, add {{ sno_aws_dir }}/hosts-entries.txt to this workstation's /etc/hosts"
           - >-
             {{ ('oc:       KUBECONFIG=' ~ sno_aws_dir ~ '/kubeconfig oc get nodes')

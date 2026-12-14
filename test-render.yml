@@ -111,6 +111,36 @@
         dest: /tmp/sno-rendered/openshift-mcp-server-pod.yaml
         mode: "0644"
 
+    # The monitoring toolset is "observability" in the default image and
+    # "metrics" in newer builds, with different config blocks. The server
+    # refuses to start on the wrong name, so check each render carries the
+    # block for its own toolset and not the other's.
+    - name: Render openshift-mcp-server-pod.yaml (metrics toolset)
+      ansible.builtin.template:
+        src: templates/openshift-mcp-server-pod.yaml.j2
+        dest: /tmp/sno-rendered/openshift-mcp-server-pod-metrics.yaml
+        mode: "0644"
+      vars:
+        sno_mcp_toolsets: [core, config, openshift, metrics]
+
+    - name: Read the MCP server configs back
+      ansible.builtin.set_fact:
+        _mcp_toml_default: >-
+          {{ (lookup('ansible.builtin.file', '/tmp/sno-rendered/openshift-mcp-server-pod.yaml')
+              | from_yaml_all | list)[0].data['config.toml'] }}
+        _mcp_toml_metrics: >-
+          {{ (lookup('ansible.builtin.file', '/tmp/sno-rendered/openshift-mcp-server-pod-metrics.yaml')
+              | from_yaml_all | list)[0].data['config.toml'] }}
+
+    - name: Assert each MCP config matches its toolset
+      ansible.builtin.assert:
+        that:
+          - "'[toolset_configs.observability]' in _mcp_toml_default"
+          - "'[toolset_configs.metrics]' not in _mcp_toml_default"
+          - "'[toolset_configs.metrics]' in _mcp_toml_metrics"
+          - "'prometheus_url' in _mcp_toml_metrics"
+          - "'[toolset_configs.observability]' not in _mcp_toml_metrics"
+
     # --- disconnected variants ---
     # `tofu validate` only covers the .tf output, so the YAML templates are
     # parsed back here instead. install-config.yaml.j2 is the one that matters:

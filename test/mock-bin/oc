@@ -5,6 +5,8 @@
 # cluster reports, so every wait/assert passes on the first try. Knobs:
 #   MOCK_OC_OCP_VERSION  ClusterVersion to report (default 4.20.42)
 #   MOCK_OC_IDPS         names of the identity providers already configured
+#   MOCK_OC_DSC_VERSIONS DataScienceCluster versions the CRD serves (default
+#                        "v1 v2", RHOAI 3.x; "v1" is what 2.x serves)
 set -u
 echo "[mock-oc] $*" >> "${MOCK_LOG:-/dev/null}"
 args="$*"
@@ -24,8 +26,10 @@ case "$args" in
     # The three defaults a 5.x cluster creates (no redhat-marketplace).
     printf 'clustercatalog.olm.operatorframework.io/%s\n' \
       openshift-certified-operators openshift-community-operators openshift-redhat-operators ;;
-  "get csr"*)
-    : ;;
+  "get csr --no-headers")
+    # One already approved, one pending: 06 must approve only the latter.
+    echo 'csr-done   5m  kubernetes.io/kube-apiserver-client-kubelet  system:node:x  <none>  Approved,Issued'
+    echo 'csr-mock1  1m  kubernetes.io/kube-apiserver-client-kubelet  system:node:x  <none>  Pending' ;;
   "adm certificate approve"*)
     echo 'certificatesigningrequest.certificates.k8s.io approved' ;;
   "get node "*)
@@ -59,6 +63,14 @@ case "$args" in
     echo 'cs-redhat-operator-index-v4-20=READY' ;;
   "get csv -n openshift-nmstate"*)
     echo 'kubernetes-nmstate-operator.4.20.0 Succeeded' ;;
+  "get imagestream tools -n openshift"*)
+    # The real oc rejects an unquoted filter value ("unrecognized identifier
+    # latest"), which is what reached it when the command module stripped
+    # the quotes — so insist on them here too.
+    case "$args" in
+      *'@.name=="latest"'*) printf 'quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:%064d' 7 ;;
+      *) echo 'error: unrecognized identifier latest' >&2; exit 1 ;;
+    esac ;;
   "debug node/"*)
     echo '192.168.31.5 via 192.168.30.1 dev storage0 src 192.168.30.10'
     echo 'sdb  5G iscsi LIO-ORG lun0' ;;
@@ -84,6 +96,8 @@ case "$args" in
     echo 'successfully rolled out' ;;
   "delete job"*)
     : ;;
+  "get crd datascienceclusters.datasciencecluster.opendatahub.io"*)
+    printf '%s' "${MOCK_OC_DSC_VERSIONS:-v1 v2}" ;;
   "get packagemanifest rhods-operator"*)
     printf 'fast stable stable-3.4' ;;
   "get datasciencecluster default-dsc -o json")

@@ -3,10 +3,10 @@
 #
 # openshift-mcp-server runtime configuration.
 #
-# The metrics toolset is configured here rather than on the command line: the
-# server exposes no CLI flags for prometheus_url / alertmanager_url, so without
-# a --config file its tools fail with "alertmanager_url not configured". The
-# remaining server settings live here too, to keep one source of truth.
+# The monitoring toolset is configured here rather than on the command line:
+# the server exposes no CLI flags for its settings (newer builds fail with
+# "alertmanager_url not configured" without a --config file). The remaining
+# server settings live here too, to keep one source of truth.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -18,10 +18,25 @@ data:
     read_only = true
     log_level = 2
 
-    # "observability" was removed from the image; "metrics" is its successor
-    # (Thanos Querier / Alertmanager). Full list: config, core, helm, kcp,
-    # kubevirt, metrics, netedge, openshift, ossm, tekton, traces.
+    # The toolset names depend on the image build. The Red Hat build
+    # (openshift-mcp-server-rhel9:0.2, the default) calls the Prometheus /
+    # Alertmanager toolset "observability"; newer upstream builds renamed it
+    # "metrics" and reject "observability". Each one gets its own config block
+    # below, so sno_mcp_toolsets alone decides which schema is rendered.
     toolsets = [{{ sno_mcp_toolsets | map('to_json') | join(', ') }}]
+{% if 'observability' in sno_mcp_toolsets %}
+
+    [toolset_configs.observability]
+    # This build looks up the thanos-querier and alertmanager-main routes in
+    # this namespace through the API and takes the bearer token and the CA
+    # bundle from the mounted kubeconfig — so it needs neither URLs nor an
+    # auth mode. The route names still have to resolve on this host, which is
+    # what 04-deploy-mcp-server.yml's /etc/hosts block is for. There is no
+    # "insecure" switch here: TLS is checked against the kubeconfig CA bundle,
+    # so sno_mcp_insecure_tls does not apply to this toolset.
+    monitoring_namespace = "openshift-monitoring"
+{% endif %}
+{% if 'metrics' in sno_mcp_toolsets %}
 
     [toolset_configs.metrics]
     # In-cluster Service DNS (thanos-querier.openshift-monitoring.svc:9091) is
@@ -50,6 +65,7 @@ data:
     # guardrails; OpenShift's Thanos Querier does not serve /api/v1/status/tsdb,
     # and leaving them on fails every query. Other guardrails stay on.
     guardrails = "!tsdb"
+{% endif %}
 
 ---
 # OpenShift MCP Server Pod

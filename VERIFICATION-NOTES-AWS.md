@@ -94,3 +94,41 @@ ansible-playbook 00-aws-host.yml \
 - インスタンス、EBS 300 GB、EIP は存在する間課金される。使い終えたら `99-aws-destroy-host.yml`。
 - SG は既定でワークステーションのグローバル IP の /32 のみ。`0.0.0.0/0` にはしない。
 - AWS の認証情報はワークステーションでのみ使い、インスタンスには渡さない (インスタンスに AWS 権限は不要)。
+
+---
+
+## 6. 第 2 ラウンド: 運用系・06・07・05 (2026-12-13)
+
+- 同じ `r8i.4xlarge` (16 vCPU / 128 GiB、gp3 500 GB) を 1 台作り、シナリオごとに `99-destroy-all.yml` で片付けて使い回した
+- シナリオ 1 は `00` 経由 (`sno_aws_run_extra_vars` に RHOAI 用の変数)、修正後の再実行とシナリオ 2・3 はインスタンス上で直接 `ansible-playbook` (00 の経路は 1 で確認済みのため)
+- ホストの ansible-core は **2.16.20** (CentOS Stream 10)。CI とモックは 2.20 系なので、版の違いに由来する問題はモックでは出ない (下表 #5)
+
+### 6.1 結果
+
+| シナリオ | 内容 | 結果 |
+|---|---|---|
+| 1 | SNO 4.20.42 + RHOAI (`sno_master_vcpu: 14`, `sno_master_memory: 48`, LVMS ディスク 100 GB): 01 → 02 → 03 → 04 → 07、`test-console.sh`、`00` の再実行 | 01 6 分 55 秒 / 02 40 分 45 秒 (bootstrap 16.1 分、install-complete 24.6 分) / 03 13 秒 / 07 5 分 15 秒。test-console 12/12。04 は MCP 経由で `prometheus_query` (up のターゲット 68) と `alertmanager_alerts` (Watchdog) が応答。07 は RHOAI 3.4.6 / DSC Ready、ダッシュボードは OAuth へ 302。07 の 2 回目も成功。`00` の再実行はインスタンスを再利用し、RHOAI のパスワードはログに 0 件 |
+| 2 | compact (OCP 5.0.x) + 06 で worker 1 台 (`sno_worker_approve_csrs: true`): 99 → 01 → 02 → 03 → 06、`test-console.sh` | 01 3 分 45 秒 / 02 35 分 46 秒 (bootstrap 23.1 分、install-complete 12.6 分) / 03 9 秒 / 06 5 分 7 秒。master ×3 + worker0 が Ready、test-console 15/15 |
+| 3 | 05 baremetal day2 (4.20.42 disconnected、`sno_master_layout: baremetal`、`kubernetes-nmstate-operator` の `stable` チャネルのみミラー): 99 → 01 → 02 → 05 | 01 18 分 45 秒 (ミラー込み) / 02 38 分 46 秒。05 は修正後に成功 (2 回目も成功、14 秒)。NMState 4.20.0 Succeeded、NNCP `master0-storage-mgmt` Available、ノードからストレージ NIC (ens5) 経由で bastion の iSCSI LUN にログインし `sdd 5G iscsi LIO-ORG lun0` を確認。ClusterVersion 4.20.42、劣化した ClusterOperator なし。最後に `99-aws-destroy-host.yml` (state が空であることを assert してから `~/sno-aws` を削除) |
+
+### 6.2 見つけて直した問題
+
+| # | 症状 | 原因 | 修正 |
+|---|---|---|---|
+| 1 | 04 の `podman kube play` が `unauthorized` | 既定イメージ (Konflux の `quay.io/redhat-user-workloads/...openshift-mcp-server`) が匿名 pull を受け付けなくなった。キャッシュの無い新しいホストで初めて表面化 | 既定を Red Hat ビルド `registry.redhat.io/openshift-mcp-beta/openshift-mcp-server-rhel9:0.2` (solution 7145023) に変更し、`--authfile` に pull secret を渡す |
+| 2 | 04 の `/healthz` が Connection refused のまま | 0.2 は監視用 toolset の名前が `observability` で、`metrics` を指定すると `invalid toolset name: metrics` で終了を繰り返す。新しい upstream ビルドは逆に `observability` を拒否する | テンプレートが `sno_mcp_toolsets` にある名前に応じて `[toolset_configs.observability]` (`monitoring_namespace` のみ。ルートは API から自動で見つける) か `[toolset_configs.metrics]` を出すように変更。既定は `observability`。test-render で両方を assert |
+| 3 | 07 が `No such file or directory: b'oc'` | 07 は PATH 上の `oc` を前提にしていたが、新しいホストでは 01 が置いた `sno_tf_dir/oc` しかない | 07 の全 play で `sno_tf_dir` を PATH の先頭に追加 |
+| 4 | 07 が `no matches for kind "DataScienceCluster" in version ".../v2"` | 4.20 のカタログでは `stable` チャネルが RHOAI **2.25** を指しており、2.x は v2 の DSC を提供しない | `sno_rhoai_channel` の既定を `stable-3.4` に変更。CSV 導入後に CRD が v2 を提供しているか assert (2.x は 3.x へその場で上げられないので、メッセージで削除手順を案内)。モックにネガティブテストを追加 |
+| 5 | 07 の 2 回目でバケット作成 Job が `bucket rhoai already exists` で CrashLoop → タイムアウト | テンプレートのコメントは「既存バケットの作成は無害」としていたが、seaweedfs 4.55 の `s3.bucket.create` は失敗を返す | 一覧に無いときだけ作成するように変更 |
+| 6 | 06 の CSR 承認タスクが `expected token 'end of print statement', got 'not'` | ガイドの go-template (`{{range .items}}{{if not .status}}…`) を `{% raw %}` で囲んで `environment` に渡していたが、ansible-core **2.16** はこれをもう一度テンプレート処理する (2.20 では起きない) | `oc get csr --no-headers \| awk '$NF == "Pending"'` で選ぶ方式に変更。モックの `oc` が承認済みと Pending を 1 件ずつ返し、Pending だけ承認されることを mock-run で確認 |
+| 7 | 05 の iSCSI 確認 (`oc debug node`) が 15 分でタイムアウト | `oc debug node` の既定イメージ `registry.redhat.io/rhel9/support-tools` はミラーに無く、disconnected ではデバッグ Pod が `ImagePullBackOff` のまま | `openshift/tools` ImageStream が digest で指すリリース同梱の tools イメージを `--image` に渡す (リリースの IDMS でミラーに解決される)。mock-run で `--image` を assert |
+| 8 | 7 の修正直後、`unrecognized identifier latest` | `command` モジュールの引数分割で jsonpath の `"latest"` の引用符が消えた | jsonpath 全体を単引用符で囲む。モックの `oc` も引用符の無いフィルタを拒否するようにした |
+| — | `00` の失敗時出力に RHOAI のパスワードが出た | `sno_aws_run_extra_vars` をコマンドラインの JSON として埋め込んでいたため、失敗時の `cmd` に出る | インスタンス上に 0600 のファイルとして書き (`no_log`)、`-e @file` で渡す。サマリにはキー名だけを出す |
+| — | 07 が新しいホストで htpasswd を作れない | 07 は `htpasswd` を前提にしているが何もインストールしない | `00` のパッケージに `httpd-tools` を追加 |
+
+### 6.3 気付いたが直していないもの
+
+- 07 の 2 回目でも `changed=11` になる。`oc apply` 系のタスクは `changed_when: true` なので設計どおりだが、冪等性をログで確認したい場合は紛らわしい。
+- `test/test-console.sh` は kubeadmin パスワードを `[OK]` 行として出力する (CLAUDE.md に記載済み)。`grep OK` などでの抜き出しでもパスワードが混ざるので注意。
+- 06 の再実行 (同じ設定) はノード ISO を作り直さず 4 秒で終わった (モックと同じ挙動を実機でも確認)。
+- 2.25 を誤って入れた後に 3.4 へ入れ直すには、Subscription / CSV / DSCInitialization を削除する必要がある。Operator を先に消すと DSCInitialization のファイナライザが残るので、手で外した。
