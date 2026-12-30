@@ -100,6 +100,10 @@ cp "$REPO_ROOT/test/mock-bin/oc" "$WORKDIR/dist/client/oc"
 tar -czf "$WORKDIR/dist/openshift-client-linux.tar.gz" -C "$WORKDIR/dist/client" oc
 # The disconnected phase fetches oc-mirror the same way.
 tar -czf "$WORKDIR/dist/oc-mirror.tar.gz" -C "$REPO_ROOT/test/mock-bin" oc-mirror
+# 01 and mirror-content verify the tarballs against the release directory's
+# sha256sum.txt, as mirror.openshift.com publishes it.
+dist_checksums() { (cd "$WORKDIR/dist" && sha256sum ./*.tar.gz | sed 's| \./| |' > sha256sum.txt); }
+dist_checksums
 echo "==> built fake installer and client tarballs"
 
 # --- Bastion stand-in --------------------------------------------------------
@@ -268,10 +272,19 @@ else
   echo "!! 01 failed with an untracked bastion domain — see $WORKDIR/orphan.log" >&2; rc=1
 fi
 
-echo "==> 01 with a bastion the state tracks: left alone"
+echo "==> 01 with a bastion and a master the state tracks"
+# Also a re-run after 02: the master's disks must leave the state together with
+# its domain (01 removes the master files, so a volume left in the state would
+# be destroyed under the running VM), and the bastion must stay. A new
+# installer tarball is published first: 01 must pick it up rather than keep
+# the binary it extracted on the first run.
+cp "$REPO_ROOT/test/mock-bin/openshift-install" "$WORKDIR/dist/openshift-install"
+echo '# mock-installer-rev2' >> "$WORKDIR/dist/openshift-install"
+tar -czf "$WORKDIR/dist/openshift-install-linux.tar.gz" -C "$WORKDIR/dist" openshift-install
+dist_checksums
 before=$(bastion_undefines)
 if MOCK_VIRSH_DOMAINS=sno01_bastion0 \
-     MOCK_TOFU_STATE=$'libvirt_pool.default\nlibvirt_domain.sno01_bastion0' \
+     MOCK_TOFU_STATE=$'libvirt_pool.default\nlibvirt_domain.sno01_bastion0\nlibvirt_domain.sno01_master0\nlibvirt_volume.sno01_master0_0\nlibvirt_volume.sno01_master0_lvms' \
      ansible-playbook -i "$REPO_ROOT/test/inventory" --limit localhost \
      "${OVERRIDES[@]}" "$REPO_ROOT/01-infra-bastion.yml" >"$WORKDIR/tracked.log" 2>&1; then
   if [ "$(bastion_undefines)" -eq "$before" ]; then
@@ -279,9 +292,30 @@ if MOCK_VIRSH_DOMAINS=sno01_bastion0 \
   else
     echo "!! 01 undefined a bastion the state still tracks" >&2; rc=1
   fi
+  for addr in libvirt_domain.sno01_master0 libvirt_volume.sno01_master0_0 libvirt_volume.sno01_master0_lvms; do
+    grep -qxF "[mock-tofu] argv: state rm $addr" "$MOCK_LOG" \
+      || { echo "!! 01 left $addr in the state" >&2; rc=1; }
+  done
+  if grep -q 'argv: state rm libvirt_domain.sno01_bastion0' "$MOCK_LOG"; then
+    echo "!! 01 removed the bastion from the state" >&2; rc=1
+  fi
+  grep -q 'mock-installer-rev2' "$WORKDIR/work/openshift-install" \
+    || { echo "!! 01 kept the old openshift-install after the tarball changed" >&2; rc=1; }
 else
   echo "!! 01 failed with a tracked bastion — see $WORKDIR/tracked.log" >&2; rc=1
 fi
+
+echo "==> 02 after that 01: the master's disk is imported, not recreated"
+mkdir -p "$WORKDIR/pool" && touch "$WORKDIR/pool/sno01_master0_0.qcow2"
+if MOCK_TOFU_STATE=$'libvirt_pool.default\nlibvirt_domain.sno01_bastion0' \
+     ansible-playbook -i "$REPO_ROOT/test/inventory" "${LIMIT_ARGS[@]}" \
+     "${OVERRIDES[@]}" "$REPO_ROOT/02-create-sno-cluster.yml" >"$WORKDIR/import.log" 2>&1 \
+   && grep -qF "argv: import -input=false libvirt_volume.sno01_master0_0 $WORKDIR/pool/sno01_master0_0.qcow2" "$MOCK_LOG"; then
+  echo "    imported sno01_master0_0 from the pool, as expected"
+else
+  echo "!! 02 did not import the untracked master volume — see $WORKDIR/import.log" >&2; rc=1
+fi
+rm -f "$WORKDIR/pool/sno01_master0_0.qcow2"
 
 echo "==> 01 when tofu state list fails: bastion domain left alone"
 # A failed listing is not proof of absence; the phase only checks that the

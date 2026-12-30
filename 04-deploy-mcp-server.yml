@@ -168,6 +168,7 @@
       no_log: true
       tags:
         - kubeconfig
+        - deploy
 
     - name: Create the MCP working directory
       ansible.builtin.file:

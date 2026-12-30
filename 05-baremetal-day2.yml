@@ -38,6 +38,16 @@
       register: tf_bastion_ip
       changed_when: false
 
+    # A missing output makes `tofu output -raw` print a warning to stdout and
+    # still exit 0, so check the shape rather than trusting the exit code.
+    - name: Assert the bastion has a management IP
+      ansible.builtin.assert:
+        that:
+          - (tf_bastion_ip.stdout | trim) is match('^\d{1,3}(\.\d{1,3}){3}$')
+        fail_msg: >-
+          The bastion has no management IP. Check the libvirt DHCP lease with
+          `virsh -c qemu:///system domifaddr {{ sno_prefix }}_bastion0`.
+
     - name: Add bastion to inventory
       ansible.builtin.add_host:
         name: bastion_server

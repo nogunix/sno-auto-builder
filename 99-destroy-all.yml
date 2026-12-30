@@ -112,10 +112,41 @@
         - "net-undefine {{ sno_prefix }}_storage"
         - "net-destroy default_network"
         - "net-undefine default_network"
-        - "pool-destroy default"
-        - "pool-undefine default"
       failed_when: false
       changed_when: false
+
+    # infra.tf.j2 names its pool literally `default`, which is also the name
+    # of libvirt's stock pool (/var/lib/libvirt/images). Only remove a pool by
+    # that name when it is ours, i.e. its target path is sno_pool_dir —
+    # otherwise a 99 after a failed 01 takes someone else's storage with it.
+    # Same guard as test/cycle-test.sh, which only covered unattended runs.
+    - name: Read the target path of the libvirt pool named default
+      ansible.builtin.command:
+        cmd: virsh -c qemu:///system pool-dumpxml default
+      register: _sno_pool_xml
+      failed_when: false
+      changed_when: false
+
+    - name: Remove the libvirt pool named default if it is this lab's
+      ansible.builtin.command:
+        cmd: "virsh -c qemu:///system {{ item }}"
+      loop:
+        - pool-destroy default
+        - pool-undefine default
+      when:
+        - _sno_pool_xml.rc == 0
+        - ('<path>' ~ sno_pool_dir ~ '</path>') in _sno_pool_xml.stdout
+      failed_when: false
+      changed_when: false
+
+    - name: Report a libvirt pool named default that was left alone
+      ansible.builtin.debug:
+        msg: >-
+          Left the libvirt pool 'default' in place: its target path is not
+          {{ sno_pool_dir }}, so it does not belong to this lab.
+      when:
+        - _sno_pool_xml.rc == 0
+        - ('<path>' ~ sno_pool_dir ~ '</path>') not in _sno_pool_xml.stdout
 
     - name: Remove base directory (pool, work, ISO, scripts)
       ansible.builtin.file:
@@ -178,10 +209,13 @@
 
     # Unconditional for the same reason as the rest of this teardown: cheap,
     # idempotent, and skipping it would leave the removed anchor still baked
-    # into the extracted bundle.
+    # into the extracted bundle. `removes:` only skips hosts without the tool
+    # (Debian/Ubuntu), where the anchor directory is not used and the command
+    # would otherwise abort the rest of the teardown.
     - name: Rebuild the system trust bundle
       ansible.builtin.command:
         cmd: update-ca-trust extract
+        removes: /usr/bin/update-ca-trust
       become: true
       changed_when: false
 

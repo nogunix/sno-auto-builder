@@ -22,7 +22,7 @@ networking:
 platform:
   none: {}
 fips: false
-{% if sno_disconnected %}
+{% if sno_disconnected | bool %}
 # Disconnected: no proxy block at all. The cluster reaches the bastion and
 # nothing else, so handing it a squid that can egress would defeat the point.
 #

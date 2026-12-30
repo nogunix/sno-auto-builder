@@ -260,14 +260,6 @@
       loop_control:
         label: "{{ item.path | basename }}"
 
-    - name: Remove master domains from OpenTofu state if present (managed by 02-create-sno-cluster.yml)
-      ansible.builtin.command:
-        cmd: tofu state rm libvirt_domain.{{ sno_prefix }}_{{ item }}
-        chdir: "{{ sno_tf_dir }}"
-      loop: "{{ sno_master_nodes | map(attribute='name') | list }}"
-      failed_when: false
-      changed_when: false
-
     - name: Generate OpenTofu manifests
       ansible.builtin.template:
         src: "templates/{{ item.src }}"
@@ -299,6 +291,22 @@
       register: _sno_tf_state_list
       changed_when: false
       failed_when: false
+
+    # The master manifests were removed above, so every master resource still
+    # in the state — the disk volumes as well as the domain — would otherwise
+    # be planned for destruction by the apply below. Dropping only the domain
+    # used to leave `<prefix>_<master>_0` behind, and re-running 01 deleted
+    # the qcow2 under a running master. 02 imports the volumes back.
+    - name: Remove master resources from OpenTofu state (managed by 02-create-sno-cluster.yml)
+      ansible.builtin.command:
+        cmd: tofu state rm {{ item }}
+        chdir: "{{ sno_tf_dir }}"
+      loop: >-
+        {{ _sno_tf_state_list.stdout_lines
+           | select('match', '^libvirt_(domain|volume)\.' ~ sno_prefix ~ '_(' ~ (sno_master_nodes | map(attribute='name') | join('|')) ~ ')(_[^.]+)?$')
+           | list }}
+      when: _sno_tf_state_list.rc == 0
+      changed_when: true
 
     - name: Check whether the bastion domain exists in libvirt
       ansible.builtin.command:
@@ -595,11 +603,20 @@
       ansible.builtin.set_fact:
         _sno_ssh_pubkey: "{{ _sno_ssh_pubkey_b64.content | b64decode | trim }}"
 
+    # The tarball names are fixed, so without a checksum get_url would keep an
+    # existing file forever and a changed sno_cluster_version (or a stream such
+    # as stable-4.20 moving on) would still build the ISO with the old
+    # installer — the release-digest mismatch tasks/mirror-ca.yml asserts
+    # against. The release directory's sha256sum.txt makes get_url download
+    # again whenever the published tarball differs from the one on disk, and
+    # the extract follows that rather than `creates:`.
     - name: Download openshift-install tarball
       ansible.builtin.get_url:
         url: "{{ sno_installer_url }}"
         dest: "{{ sno_tf_dir }}/openshift-install-linux.tar.gz"
+        checksum: "sha256:{{ sno_installer_url | dirname }}/sha256sum.txt"
         mode: '0644'
+      register: _sno_installer_tarball
 
     - name: Extract openshift-install binary
       ansible.builtin.unarchive:
@@ -607,7 +624,7 @@
         dest: "{{ sno_tf_dir }}"
         include:
           - openshift-install
-        creates: "{{ sno_installer_path }}"
+      when: _sno_installer_tarball is changed or sno_installer_path is not file
 
     # The agent ISO step execs `oc`; a fresh host (first seen on an EC2 lab
     # host) has none. Same release directory as the installer, so they match.
@@ -615,7 +632,9 @@
       ansible.builtin.get_url:
         url: "{{ sno_client_url }}"
         dest: "{{ sno_tf_dir }}/openshift-client-linux.tar.gz"
+        checksum: "sha256:{{ sno_client_url | dirname }}/sha256sum.txt"
         mode: '0644'
+      register: _sno_client_tarball
 
     - name: Extract the oc binary
       ansible.builtin.unarchive:
@@ -623,7 +642,7 @@
         dest: "{{ sno_tf_dir }}"
         include:
           - oc
-        creates: "{{ sno_tf_dir }}/oc"
+      when: _sno_client_tarball is changed or (sno_tf_dir ~ '/oc') is not file
 
     # Must precede install-config: the ISO is built from the mirrored payload,
     # and the template needs the CA and the merged pull secret this sets up.
