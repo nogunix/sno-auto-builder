@@ -53,6 +53,8 @@
         chdir: "{{ sno_tf_dir }}"
       register: tf_bastion_ip
       changed_when: false
+      # Read-only, and the assert below needs its real output in --check too.
+      check_mode: false
 
     # A missing output makes `tofu output -raw` print a warning to stdout and
     # still exit 0, so check the shape rather than trusting the exit code.

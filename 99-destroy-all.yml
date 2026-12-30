@@ -127,15 +127,29 @@
       failed_when: false
       changed_when: false
 
+    # libvirt stores the path normalized (no repeated or trailing slashes) and
+    # XML-escaped, so both sides are normalized the same way before comparing:
+    # a sno_base_dir with a trailing slash must still match its own pool.
+    - name: Decide whether the libvirt pool named default is this lab's
+      ansible.builtin.set_fact:
+        _sno_pool_is_ours: "{{ _sno_pool_xml.rc == 0 and _sno_pool_path_libvirt == _sno_pool_path_ours }}"
+      vars:
+        _sno_pool_path_libvirt: >-
+          {{ (_sno_pool_xml.stdout | regex_findall('<path>([^<]*)</path>') + [''])
+             | first
+             | replace('&lt;', '<') | replace('&gt;', '>') | replace('&quot;', '"')
+             | replace('&apos;', "'") | replace('&amp;', '&')
+             | regex_replace('/+', '/') | regex_replace('/$', '') }}
+        _sno_pool_path_ours: >-
+          {{ sno_pool_dir | regex_replace('/+', '/') | regex_replace('/$', '') }}
+
     - name: Remove the libvirt pool named default if it is this lab's
       ansible.builtin.command:
         cmd: "virsh -c qemu:///system {{ item }}"
       loop:
         - pool-destroy default
         - pool-undefine default
-      when:
-        - _sno_pool_xml.rc == 0
-        - ('<path>' ~ sno_pool_dir ~ '</path>') in _sno_pool_xml.stdout
+      when: _sno_pool_is_ours | bool
       failed_when: false
       changed_when: false
 
@@ -146,7 +160,7 @@
           {{ sno_pool_dir }}, so it does not belong to this lab.
       when:
         - _sno_pool_xml.rc == 0
-        - ('<path>' ~ sno_pool_dir ~ '</path>') not in _sno_pool_xml.stdout
+        - not (_sno_pool_is_ours | bool)
 
     - name: Remove base directory (pool, work, ISO, scripts)
       ansible.builtin.file:

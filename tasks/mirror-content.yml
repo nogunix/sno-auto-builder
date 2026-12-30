@@ -67,15 +67,32 @@
     # sno_oc_mirror_version keeps the old binary.
     checksum: "sha256:{{ sno_oc_mirror_url | dirname }}/sha256sum.txt"
     mode: '0644'
+
+- name: Checksum the oc-mirror tarball
+  ansible.builtin.stat:
+    path: "{{ sno_mirror_dir }}/oc-mirror.tar.gz"
+    checksum_algorithm: sha256
   register: _sno_oc_mirror_tarball
 
+# The marker is written only after a successful extract, so a refreshed
+# tarball whose extract was interrupted is extracted again on the next run
+# instead of leaving the old binary in place.
 - name: Extract the oc-mirror binary
   ansible.builtin.unarchive:
     src: "{{ sno_mirror_dir }}/oc-mirror.tar.gz"
     dest: "{{ sno_mirror_dir }}"
     include:
       - oc-mirror
-  when: _sno_oc_mirror_tarball is changed or (sno_mirror_dir ~ '/oc-mirror') is not file
+  when: >-
+    (sno_mirror_dir ~ '/oc-mirror') is not file
+    or lookup('ansible.builtin.file', sno_mirror_dir ~ '/oc-mirror.tar.gz.extracted', errors='ignore')
+       != _sno_oc_mirror_tarball.stat.checksum
+
+- name: Record which oc-mirror tarball was extracted
+  ansible.builtin.copy:
+    content: "{{ _sno_oc_mirror_tarball.stat.checksum }}"
+    dest: "{{ sno_mirror_dir }}/oc-mirror.tar.gz.extracted"
+    mode: '0644'
 
 # Unlike openshift-install, the oc-mirror tarball ships the binary without an
 # execute bit (0640), so the mirror run below fails with EACCES without this.

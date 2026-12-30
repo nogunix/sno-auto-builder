@@ -609,22 +609,39 @@
     # installer — the release-digest mismatch tasks/mirror-ca.yml asserts
     # against. The release directory's sha256sum.txt makes get_url download
     # again whenever the published tarball differs from the one on disk, and
-    # the extract follows that rather than `creates:`.
+    # the extract follows the tarball's checksum rather than `creates:`.
     - name: Download openshift-install tarball
       ansible.builtin.get_url:
         url: "{{ sno_installer_url }}"
         dest: "{{ sno_tf_dir }}/openshift-install-linux.tar.gz"
         checksum: "sha256:{{ sno_installer_url | dirname }}/sha256sum.txt"
         mode: '0644'
+
+    - name: Checksum the openshift-install tarball
+      ansible.builtin.stat:
+        path: "{{ sno_tf_dir }}/openshift-install-linux.tar.gz"
+        checksum_algorithm: sha256
       register: _sno_installer_tarball
 
-    - name: Extract openshift-install binary
+    # The marker is written only after a successful extract, so a refreshed
+    # tarball whose extract was interrupted is extracted again on the next run
+    # instead of leaving the old binary in place.
+    - name: Extract the openshift-install binary
       ansible.builtin.unarchive:
         src: "{{ sno_tf_dir }}/openshift-install-linux.tar.gz"
         dest: "{{ sno_tf_dir }}"
         include:
           - openshift-install
-      when: _sno_installer_tarball is changed or sno_installer_path is not file
+      when: >-
+        sno_installer_path is not file
+        or lookup('ansible.builtin.file', sno_tf_dir ~ '/openshift-install-linux.tar.gz.extracted', errors='ignore')
+           != _sno_installer_tarball.stat.checksum
+
+    - name: Record which openshift-install tarball was extracted
+      ansible.builtin.copy:
+        content: "{{ _sno_installer_tarball.stat.checksum }}"
+        dest: "{{ sno_tf_dir }}/openshift-install-linux.tar.gz.extracted"
+        mode: '0644'
 
     # The agent ISO step execs `oc`; a fresh host (first seen on an EC2 lab
     # host) has none. Same release directory as the installer, so they match.
@@ -634,15 +651,32 @@
         dest: "{{ sno_tf_dir }}/openshift-client-linux.tar.gz"
         checksum: "sha256:{{ sno_client_url | dirname }}/sha256sum.txt"
         mode: '0644'
+
+    - name: Checksum the oc tarball
+      ansible.builtin.stat:
+        path: "{{ sno_tf_dir }}/openshift-client-linux.tar.gz"
+        checksum_algorithm: sha256
       register: _sno_client_tarball
 
+    # The marker is written only after a successful extract, so a refreshed
+    # tarball whose extract was interrupted is extracted again on the next run
+    # instead of leaving the old binary in place.
     - name: Extract the oc binary
       ansible.builtin.unarchive:
         src: "{{ sno_tf_dir }}/openshift-client-linux.tar.gz"
         dest: "{{ sno_tf_dir }}"
         include:
           - oc
-      when: _sno_client_tarball is changed or (sno_tf_dir ~ '/oc') is not file
+      when: >-
+        (sno_tf_dir ~ '/oc') is not file
+        or lookup('ansible.builtin.file', sno_tf_dir ~ '/openshift-client-linux.tar.gz.extracted', errors='ignore')
+           != _sno_client_tarball.stat.checksum
+
+    - name: Record which oc tarball was extracted
+      ansible.builtin.copy:
+        content: "{{ _sno_client_tarball.stat.checksum }}"
+        dest: "{{ sno_tf_dir }}/openshift-client-linux.tar.gz.extracted"
+        mode: '0644'
 
     # Must precede install-config: the ISO is built from the mirrored payload,
     # and the template needs the CA and the merged pull secret this sets up.

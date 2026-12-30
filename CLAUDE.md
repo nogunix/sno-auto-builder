@@ -90,7 +90,7 @@ cd /tmp/sno-rendered && tofu init -backend=false && tofu validate && tofu fmt -c
 
 ```bash
 podman run --rm -v "$PWD":/repo:Z -w /repo fedora:44 bash -c \
-  'dnf install -y ansible-core tar openssh-server openssh-clients sshpass openssl "libgpgme.so.11()(64bit)" && \
+  'dnf install -y ansible-core git tar openssh-server openssh-clients sshpass openssl "libgpgme.so.11()(64bit)" && \
    ansible-galaxy collection install -r requirements.yml && ./test/mock-run.sh'
 ```
 
