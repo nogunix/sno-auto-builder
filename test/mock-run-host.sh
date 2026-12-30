@@ -199,7 +199,17 @@ run_pb 04-deploy-mcp-server.yml
 stop_stubs
 
 run_pb 03-expose-console.yml
-run_pb 99-destroy-all.yml
+# A pool named default that is libvirt's stock one, not this lab's: 99 must
+# leave it alone (infra.tf.j2 names its own pool literally "default").
+MOCK_VIRSH_POOL_PATH=/var/lib/libvirt/images run_pb 99-destroy-all.yml
+if grep -q 'pool-undefine default' "$MOCK_LOG"; then
+  echo "!! 99 undefined a default pool that points outside sno_pool_dir" >&2; rc=1
+fi
+# The lab's own pool: a second (otherwise no-op) 99 must remove it.
+MOCK_VIRSH_POOL_PATH="$WORKDIR/pool" run_pb 99-destroy-all.yml
+if ! grep -q 'pool-undefine default' "$MOCK_LOG"; then
+  echo "!! 99 did not undefine the lab's own default pool" >&2; rc=1
+fi
 
 # --- Teardown symmetry -------------------------------------------------------
 # CLAUDE.md: 99's markers must stay byte-identical to what 03 and 04 write, or

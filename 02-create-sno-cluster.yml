@@ -125,6 +125,41 @@
       failed_when: false
       changed_when: false
 
+    # 01 drops every master resource from the state (its apply would otherwise
+    # destroy the disks), so after a re-run of 01 the volumes still exist in
+    # the pool but are untracked, and creating them again fails with
+    # "storage volume ... already exists". Import them instead, which keeps
+    # the disks exactly as a 02 re-run without 01 in between does.
+    - name: List the resources in the OpenTofu state
+      ansible.builtin.command:
+        cmd: tofu state list
+        chdir: "{{ sno_tf_dir }}"
+      register: _sno_tf_state_list
+      changed_when: false
+      failed_when: false
+
+    - name: Import master volumes that exist in the pool but not in the state
+      ansible.builtin.command:
+        cmd: tofu import -input=false libvirt_volume.{{ item }} {{ sno_pool_dir }}/{{ item }}.qcow2
+        chdir: "{{ sno_tf_dir }}"
+        removes: "{{ sno_pool_dir }}/{{ item }}.qcow2"
+      changed_when: true
+      loop: "{{ _sno_master_volumes | difference(_sno_tracked) }}"
+      when: _sno_tf_state_list.rc == 0
+      vars:
+        _sno_tracked: >-
+          {{ _sno_tf_state_list.stdout_lines
+             | select('match', '^libvirt_volume\.')
+             | map('regex_replace', '^libvirt_volume\.', '')
+             | list }}
+        # Read from the master files rendered above, so the names cannot
+        # drift from master.tf.j2's (layout, LVMS disk, baremetal disks).
+        _sno_master_volumes: >-
+          {{ query('ansible.builtin.file',
+                   *query('ansible.builtin.fileglob', sno_tf_dir ~ '/' ~ sno_prefix ~ '_cluster_*.tf'))
+             | join('\n')
+             | regex_findall('resource "libvirt_volume" "([^"]+)"') }}
+
     # Stop it first: `virsh undefine` on a *running* domain only makes it
     # transient — it keeps running under the same name, and the apply below
     # then fails with "domain 'sno01_master0' already exists". Re-running 02

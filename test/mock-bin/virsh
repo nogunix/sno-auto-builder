@@ -6,6 +6,24 @@
 # undefine succeed for them.
 set -u
 echo "[mock-virsh] $*" >> "${MOCK_LOG:-/dev/null}"
+# MOCK_VIRSH_POOL_PATH defines a pool named default with that target path,
+# so 99 can be checked to remove only a pool that points at sno_pool_dir.
+if [ "${1:-}" = "-c" ]; then shift 2; fi
+case "${1:-} ${2:-}" in
+  "pool-dumpxml default")
+    if [ -n "${MOCK_VIRSH_POOL_PATH:-}" ]; then
+      printf '<pool type="dir">\n  <name>default</name>\n  <target>\n    <path>%s</path>\n  </target>\n</pool>\n' "$MOCK_VIRSH_POOL_PATH"
+      exit 0
+    fi
+    echo "error: failed to get pool 'default'" >&2
+    exit 1
+    ;;
+  "pool-destroy default"|"pool-undefine default")
+    [ -n "${MOCK_VIRSH_POOL_PATH:-}" ] && exit 0
+    echo "error: failed to get pool 'default'" >&2
+    exit 1
+    ;;
+esac
 dom="${*: -1}"
 for d in ${MOCK_VIRSH_DOMAINS:-}; do
   if [ "$d" = "$dom" ]; then

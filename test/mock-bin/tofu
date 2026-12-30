@@ -38,10 +38,18 @@ case "${1:-}" in
       [ -n "${MOCK_TOFU_STATE:-}" ] && printf '%s\n' "$MOCK_TOFU_STATE"
       exit 0
     fi
-    # `tofu state rm ...` on a fresh state: the playbooks wrap this in
-    # failed_when:false, so a non-zero exit is the realistic path.
+    # `tofu state rm <addr>` succeeds for an address listed in
+    # MOCK_TOFU_STATE and fails otherwise (fresh state), as real tofu does.
+    if [ "${2:-}" = "rm" ] && printf '%s\n' "${MOCK_TOFU_STATE:-}" | grep -qxF -- "${3:-}"; then
+      echo "Removed ${3:-}"
+      echo "Successfully removed 1 resource instance(s)."
+      exit 0
+    fi
     echo "Invalid target \"${3:-}\"" >&2
     exit 1
+    ;;
+  import)
+    echo "Import successful!"
     ;;
   output)
     if [ "${2:-}" = "-json" ]; then

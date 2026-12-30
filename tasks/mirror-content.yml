@@ -63,7 +63,11 @@
   ansible.builtin.get_url:
     url: "{{ sno_oc_mirror_url }}"
     dest: "{{ sno_mirror_dir }}/oc-mirror.tar.gz"
+    # Same reason as 01's installer download: without it a changed
+    # sno_oc_mirror_version keeps the old binary.
+    checksum: "sha256:{{ sno_oc_mirror_url | dirname }}/sha256sum.txt"
     mode: '0644'
+  register: _sno_oc_mirror_tarball
 
 - name: Extract the oc-mirror binary
   ansible.builtin.unarchive:
@@ -71,7 +75,7 @@
     dest: "{{ sno_mirror_dir }}"
     include:
       - oc-mirror
-    creates: "{{ sno_mirror_dir }}/oc-mirror"
+  when: _sno_oc_mirror_tarball is changed or (sno_mirror_dir ~ '/oc-mirror') is not file
 
 # Unlike openshift-install, the oc-mirror tarball ships the binary without an
 # execute bit (0640), so the mirror run below fails with EACCES without this.
