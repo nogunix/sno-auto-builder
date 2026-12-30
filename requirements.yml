@@ -1,12 +1,24 @@
 ---
+# Installed from the upstream git repositories, pinned to the commit of each
+# release tag, so `ansible-galaxy collection install -r requirements.yml`
+# never needs galaxy.ansible.com and a moved tag cannot change what is
+# installed. None of the three declares collection dependencies, so nothing
+# is resolved through Galaxy either. To update one, pick the new release tag
+# and replace the commit (`git ls-remote <repo> refs/tags/<tag>`).
 collections:
   # seboolean / firewalld modules and the profile_tasks callback
-  - name: ansible.posix
-    version: ">=1.5.4"
+  # Tag 2.2.2.
+  - name: https://github.com/ansible-collections/ansible.posix.git
+    type: git
+    version: e98d9a0756458be1ac710988498000973889075c
   # 04-deploy-mcp-server.yml: ServiceAccount and RBAC objects on the cluster.
   # Also needs the python3-kubernetes library, which that playbook installs.
-  - name: kubernetes.core
-    version: ">=2.4.0"
+  # Tag 7.0.0.
+  - name: https://github.com/ansible-collections/kubernetes.core.git
+    type: git
+    version: a58580960110c95154d925dda47f7bfa1ac4aea5
   # 04-deploy-mcp-server.yml and 99-destroy-all.yml: pod and secret lifecycle
-  - name: containers.podman
-    version: ">=1.10.0"
+  # Tag 1.21.2.
+  - name: https://github.com/containers/ansible-podman-collections.git
+    type: git
+    version: ce4ffb26664ff016927abe6e1afa2f7aa1957d2d

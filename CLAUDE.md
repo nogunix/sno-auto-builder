@@ -50,6 +50,8 @@ kube play` + verify), and `verify` alone to re-check a live deployment.
 - `callbacks_enabled = ansible.posix.profile_tasks` — per-task timings. This makes `ansible.posix` a dependency of *every* playbook, not just `03`/`99`, so `ansible-galaxy collection install -r requirements.yml` must run first.
 - `localhost_warning = False`, `interpreter_python = auto_silent`, `force_handlers = True`, `pipelining = True`.
 
+`requirements.yml` installs each collection from its upstream git repository, pinned to the commit of a release tag, so installing never depends on galaxy.ansible.com and needs `git` on the machine (CI, the mock-host image and `00`'s instance all have it). Keep the pins as commit SHAs with the tag in a comment, and check that a new version still declares no collection `dependencies` — those would be resolved through Galaxy again.
+
 ## Linting and tests
 
 CI uses `ansible-lint` (GitHub Actions, `ansible/ansible-lint@v25`). The repo passes the **production** profile, so keep it that way:
