@@ -610,39 +610,25 @@
     # against. The release directory's sha256sum.txt makes get_url download
     # again whenever the published tarball differs from the one on disk, and
     # the extract follows that rather than `creates:`.
-    - name: Download openshift-install tarball
-      ansible.builtin.get_url:
-        url: "{{ sno_installer_url }}"
-        dest: "{{ sno_tf_dir }}/openshift-install-linux.tar.gz"
-        checksum: "sha256:{{ sno_installer_url | dirname }}/sha256sum.txt"
-        mode: '0644'
-      register: _sno_installer_tarball
-
-    - name: Extract openshift-install binary
-      ansible.builtin.unarchive:
-        src: "{{ sno_tf_dir }}/openshift-install-linux.tar.gz"
-        dest: "{{ sno_tf_dir }}"
-        include:
-          - openshift-install
-      when: _sno_installer_tarball is changed or sno_installer_path is not file
+    - name: Download and extract openshift-install
+      ansible.builtin.import_tasks: tasks/download-extract-binary.yml
+      vars:
+        _dl_url: "{{ sno_installer_url }}"
+        _dl_tarball: "{{ sno_tf_dir }}/openshift-install-linux.tar.gz"
+        _dl_dest_dir: "{{ sno_tf_dir }}"
+        _dl_binary: openshift-install
+        _dl_binary_path: "{{ sno_installer_path }}"
 
     # The agent ISO step execs `oc`; a fresh host (first seen on an EC2 lab
     # host) has none. Same release directory as the installer, so they match.
-    - name: Download the oc client tarball
-      ansible.builtin.get_url:
-        url: "{{ sno_client_url }}"
-        dest: "{{ sno_tf_dir }}/openshift-client-linux.tar.gz"
-        checksum: "sha256:{{ sno_client_url | dirname }}/sha256sum.txt"
-        mode: '0644'
-      register: _sno_client_tarball
-
-    - name: Extract the oc binary
-      ansible.builtin.unarchive:
-        src: "{{ sno_tf_dir }}/openshift-client-linux.tar.gz"
-        dest: "{{ sno_tf_dir }}"
-        include:
-          - oc
-      when: _sno_client_tarball is changed or (sno_tf_dir ~ '/oc') is not file
+    - name: Download and extract oc
+      ansible.builtin.import_tasks: tasks/download-extract-binary.yml
+      vars:
+        _dl_url: "{{ sno_client_url }}"
+        _dl_tarball: "{{ sno_tf_dir }}/openshift-client-linux.tar.gz"
+        _dl_dest_dir: "{{ sno_tf_dir }}"
+        _dl_binary: oc
+        _dl_binary_path: "{{ sno_tf_dir }}/oc"
 
     # Must precede install-config: the ISO is built from the mirrored payload,
     # and the template needs the CA and the merged pull secret this sets up.

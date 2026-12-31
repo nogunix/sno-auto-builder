@@ -35,6 +35,7 @@
       ansible.builtin.command:
         cmd: tofu output -raw bastion_ip
         chdir: "{{ sno_tf_dir }}"
+      check_mode: false
       register: tf_bastion_ip
       changed_when: false
 
