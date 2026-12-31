@@ -4,7 +4,10 @@
 # never needs galaxy.ansible.com and a moved tag cannot change what is
 # installed. None of the three declares collection dependencies, so nothing
 # is resolved through Galaxy either. To update one, pick the new release tag
-# and replace the commit (`git ls-remote <repo> refs/tags/<tag>`).
+# and pin the commit it points to. For an annotated tag that is the peeled
+# `^{}` line, not the tag object:
+#   git ls-remote <repo> 'refs/tags/<tag>' 'refs/tags/<tag>^{}'
+# (use the `^{}` SHA when it is listed, else the plain one).
 collections:
   # seboolean / firewalld modules and the profile_tasks callback
   # Tag 2.2.2.
