@@ -1,0 +1,51 @@
+---
+# Download a release tarball verified against its directory's sha256sum.txt and
+# extract the target binary. Tracks the extracted tarball's SHA-256 in a
+# sidecar marker written only after extraction succeeds, so an interrupted
+# extraction is retried on the next run even when an older binary still exists.
+
+- name: "Download tarball for {{ _dl_binary }}"
+  ansible.builtin.get_url:
+    url: "{{ _dl_url }}"
+    dest: "{{ _dl_tarball }}"
+    checksum: "sha256:{{ _dl_url | dirname }}/sha256sum.txt"
+    mode: '0644'
+  register: _dl_get_url
+
+- name: "Stat tarball and extraction marker for {{ _dl_binary }}"
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    checksum_algorithm: sha256
+  loop:
+    - "{{ _dl_tarball }}"
+    - "{{ _dl_binary_path }}.sha256"
+  register: _dl_stats
+
+- name: "Read extraction marker for {{ _dl_binary }}"
+  ansible.builtin.slurp:
+    src: "{{ _dl_binary_path }}.sha256"
+  register: _dl_marker
+  when: _dl_stats.results[1].stat.exists
+
+- name: "Extract binary for {{ _dl_binary }}"
+  ansible.builtin.unarchive:
+    src: "{{ _dl_tarball }}"
+    dest: "{{ _dl_dest_dir }}"
+    include:
+      - "{{ _dl_binary }}"
+  register: _dl_unarchive
+  when: >-
+    _dl_get_url is changed
+    or _dl_binary_path is not file
+    or not _dl_stats.results[1].stat.exists
+    or (_dl_marker.content | b64decode | trim) != _dl_stats.results[0].stat.checksum
+
+- name: "Record extraction marker for {{ _dl_binary }}"
+  ansible.builtin.copy:
+    content: "{{ _dl_stats.results[0].stat.checksum }}\n"
+    dest: "{{ _dl_binary_path }}.sha256"
+    mode: '0644'
+  when: >-
+    _dl_unarchive is changed
+    or not _dl_stats.results[1].stat.exists
+    or (_dl_marker.content | b64decode | trim) != _dl_stats.results[0].stat.checksum

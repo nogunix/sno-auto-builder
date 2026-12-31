@@ -127,26 +127,41 @@
       failed_when: false
       changed_when: false
 
-    - name: Remove the libvirt pool named default if it is this lab's
-      ansible.builtin.command:
-        cmd: "virsh -c qemu:///system {{ item }}"
-      loop:
-        - pool-destroy default
-        - pool-undefine default
-      when:
-        - _sno_pool_xml.rc == 0
-        - ('<path>' ~ sno_pool_dir ~ '</path>') in _sno_pool_xml.stdout
-      failed_when: false
-      changed_when: false
+    - name: Check whether the libvirt pool named default belongs to this lab
+      when: _sno_pool_xml.rc == 0
+      vars:
+        _sno_pool_raw_path: >-
+          {{ (_sno_pool_xml.stdout | regex_search('<path>([^<]*)</path>', '\1') | default([''], true)) | first }}
+        _sno_pool_xml_path: >-
+          {{ _sno_pool_raw_path
+             | replace('&amp;', '&')
+             | replace('&lt;', '<')
+             | replace('&gt;', '>')
+             | replace('&quot;', '"')
+             | replace('&apos;', "'")
+             | regex_replace('/+', '/')
+             | regex_replace('(.)/+$', '\1') }}
+        _sno_expected_pool_path: >-
+          {{ sno_pool_dir
+             | regex_replace('/+', '/')
+             | regex_replace('(.)/+$', '\1') }}
+      block:
+        - name: Remove the libvirt pool named default if it is this lab's
+          ansible.builtin.command:
+            cmd: "virsh -c qemu:///system {{ item }}"
+          loop:
+            - pool-destroy default
+            - pool-undefine default
+          when: _sno_pool_xml_path == _sno_expected_pool_path
+          failed_when: false
+          changed_when: false
 
-    - name: Report a libvirt pool named default that was left alone
-      ansible.builtin.debug:
-        msg: >-
-          Left the libvirt pool 'default' in place: its target path is not
-          {{ sno_pool_dir }}, so it does not belong to this lab.
-      when:
-        - _sno_pool_xml.rc == 0
-        - ('<path>' ~ sno_pool_dir ~ '</path>') not in _sno_pool_xml.stdout
+        - name: Report a libvirt pool named default that was left alone
+          ansible.builtin.debug:
+            msg: >-
+              Left the libvirt pool 'default' in place: its target path is not
+              {{ sno_pool_dir }}, so it does not belong to this lab.
+          when: _sno_pool_xml_path != _sno_expected_pool_path
 
     - name: Remove base directory (pool, work, ISO, scripts)
       ansible.builtin.file:
