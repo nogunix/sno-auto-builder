@@ -188,7 +188,7 @@ for _ in $(seq 20); do firewall-cmd --state >/dev/null 2>&1 && break; sleep 0.5;
 rc=0
 run_pb() {
   echo "==> $1"
-  ansible-playbook -i "$REPO_ROOT/test/inventory" "${OVERRIDES[@]}" \
+  ansible-playbook -i "$REPO_ROOT/test/inventory" "${OVERRIDES[@]}" "${@:2}" \
     "$REPO_ROOT/$1" || { rc=1; echo "!! $1 failed"; }
 }
 
@@ -205,8 +205,10 @@ MOCK_VIRSH_POOL_PATH=/var/lib/libvirt/images run_pb 99-destroy-all.yml
 if grep -q 'pool-undefine default' "$MOCK_LOG"; then
   echo "!! 99 undefined a default pool that points outside sno_pool_dir" >&2; rc=1
 fi
-# The lab's own pool: a second (otherwise no-op) 99 must remove it.
-MOCK_VIRSH_POOL_PATH="$WORKDIR/pool" run_pb 99-destroy-all.yml
+# The lab's own pool: a second (otherwise no-op) 99 must remove it — also when
+# sno_pool_dir is spelled with repeated/trailing slashes, which libvirt
+# normalizes away in the path it reports.
+MOCK_VIRSH_POOL_PATH="$WORKDIR/pool" run_pb 99-destroy-all.yml -e "sno_pool_dir=$WORKDIR//pool/"
 if ! grep -q 'pool-undefine default' "$MOCK_LOG"; then
   echo "!! 99 did not undefine the lab's own default pool" >&2; rc=1
 fi

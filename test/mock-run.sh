@@ -54,7 +54,7 @@ test/mock-run.sh refuses to run here.
 local user, so this is meant for a throwaway container or a CI runner. Run it as:
 
   podman run --rm -v "$PWD":/repo:Z -w /repo fedora:44 bash -c \
-    'dnf install -y ansible-core tar openssh-server openssh-clients sshpass openssl "libgpgme.so.11()(64bit)" && \
+    'dnf install -y ansible-core git tar openssh-server openssh-clients sshpass openssl "libgpgme.so.11()(64bit)" && \
      ansible-galaxy collection install -r requirements.yml && ./test/mock-run.sh'
 
 (openssh-clients is required: 01 and 00 run ssh-keygen.)
@@ -303,6 +303,23 @@ if MOCK_VIRSH_DOMAINS=sno01_bastion0 \
     || { echo "!! 01 kept the old openshift-install after the tarball changed" >&2; rc=1; }
 else
   echo "!! 01 failed with a tracked bastion — see $WORKDIR/tracked.log" >&2; rc=1
+fi
+
+echo "==> 01 after an interrupted extract: the binary follows the tarball"
+# The new tarball is already on disk (so get_url reports no change) but the
+# extract never finished: the binary and its marker are still the old ones.
+# 01 must extract again rather than keep the old installer.
+cp "$REPO_ROOT/test/mock-bin/openshift-install" "$WORKDIR/dist/openshift-install"
+echo '# mock-installer-rev3' >> "$WORKDIR/dist/openshift-install"
+tar -czf "$WORKDIR/dist/openshift-install-linux.tar.gz" -C "$WORKDIR/dist" openshift-install
+dist_checksums
+cp "$WORKDIR/dist/openshift-install-linux.tar.gz" "$WORKDIR/work/openshift-install-linux.tar.gz"
+if ansible-playbook -i "$REPO_ROOT/test/inventory" --limit localhost \
+     "${OVERRIDES[@]}" "$REPO_ROOT/01-infra-bastion.yml" >"$WORKDIR/reextract.log" 2>&1 \
+   && grep -q 'mock-installer-rev3' "$WORKDIR/work/openshift-install"; then
+  echo "    re-extracted the installer, as expected"
+else
+  echo "!! 01 kept the old installer after an interrupted extract — see $WORKDIR/reextract.log" >&2; rc=1
 fi
 
 echo "==> 02 after that 01: the master's disk is imported, not recreated"
